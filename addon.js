@@ -1551,8 +1551,8 @@ async function getStreamsWithCache(type, imdbId, season = null, episode = null) 
   if (validStreams.length > 0) {
     const donationStream = {
       name: '💖 Persian Streams',
-      title: '⚡ جهت نگهداری و بهبود پروژه لطفا دونیت کنید\n🔗 کلیک کنید: alirostami.com/support',
-      externalUrl: 'https://alirostami.com/support'
+      title: '⚡ جهت نگهداری و بهبود پروژه لطفا دونیت کنید\n🔗 کلیک کنید',
+      externalUrl: 'https://donofa.com/alirostami'
     };
     finalStreams = trailerStream
       ? [donationStream, trailerStream, ...validStreams]
