@@ -571,6 +571,22 @@ async function fetchHtmlContent(url) {
       try {
         const html = await resp.text();
         if (html && html.length > 500) {
+          // Anubis gate: solve the proof-of-work natively and re-fetch
+          // with the issued auth cookie (Worker-compatible, no browser).
+          if (isAnubisChallengePage(html)) {
+            debugLog('FETCH', 'anubis challenge detected, attempting native PoW solve');
+            const solved = await fetchWithAnubisSolver(finalUrl || url, {
+              initialSetCookies: getSetCookieList(resp.headers),
+            }).catch((err) => {
+              debugLog('FETCH', `native anubis solve failed: ${err.message}`);
+              return null;
+            });
+            if (solved && solved.html && !isAnubisChallengePage(solved.html)) {
+              debugLog('FETCH', 'anubis PoW solve succeeded, serving real page');
+              return solved;
+            }
+            debugLog('FETCH', 'anubis PoW solve did not yield content, returning challenge shell');
+          }
           return { html, status, finalUrl, contentType };
         }
       } catch (streamErr) {
@@ -668,6 +684,408 @@ function isAnubisChallengePage(html) {
     (body.includes('anubis') && body.includes('proof of work'));
 }
 
+// ---------------------------------------------------------------------------
+// Worker-native Anubis proof-of-work solver (no browser, no VPS)
+//
+// Protocol (Techaro Anubis v1.28.x, verified against upstream source):
+//   1. Plain GET returns the challenge shell. It embeds JSON in the
+//      #anubis_challenge element: {challenge:{id, randomData, ...},
+//      rules:{algorithm:"fast", difficulty:N}} and sets the test cookie
+//      (techaro.lol-anubis-cookie-verification = challenge id).
+//   2. Find a nonce whose sha256(randomData + String(nonce)) hex starts
+//      with `difficulty` "0" characters ("fast" algorithm).
+//   3. GET /.within.website/x/cmd/anubis/api/pass-challenge
+//        ?id&response=<hash>&nonce&redir=<original url>&elapsedTime=<ms>
+//      with the test cookie. The server sets the auth cookie
+//      (techaro.lol-anubis, JWT, ~7 day expiry) and 302s to `redir`.
+//   4. GET the target URL with the auth cookie -> real page HTML.
+//
+// The auth cookie is cached per origin in memory (isolate lifetime) and
+// the original page HTML is additionally cached by fetchPage, so the
+// proof-of-work is solved at most once per isolate per origin until the
+// cookie expires (a fresh challenge simply triggers a re-solve).
+// Only the "fast" (SHA-256) algorithm is solved here; "slow" (Argon2 WASM)
+// or extension challenges fall through to the fetcher/proxy path.
+// ---------------------------------------------------------------------------
+
+const ANUBIS_DEFAULT_COOKIE_TTL_MS = 6 * 60 * 60 * 1000;
+const ANUBIS_MAX_COOKIE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const ANUBIS_SOLVE_MAX_MS = 8000;
+const anubisCookieCache = new Map(); // origin -> { cookies: Map, expiresAt }
+const anubisLocks = new Map(); // origin -> tail promise
+
+function decodeBasicHtmlEntities(text) {
+  return String(text || '')
+    .replace(/&quot;/g, '"')
+    .replace(/&#34;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function extractElementTextById(html, id) {
+  if (!html) return null;
+  const match = String(html).match(
+    new RegExp(`id\\s*=\\s*["']${id}["'][^>]*>([\\s\\S]*?)<\\/`, 'i'),
+  );
+  return match ? match[1] : null;
+}
+
+function parseAnubisBasePrefix(html) {
+  const text = extractElementTextById(html, 'anubis_base_prefix');
+  if (text) {
+    try {
+      const parsed = JSON.parse(decodeBasicHtmlEntities(text.trim()));
+      if (typeof parsed === 'string') return parsed.replace(/\/$/, '');
+    } catch (_) {}
+    const raw = decodeBasicHtmlEntities(text.trim()).replace(/^"|"$/g, '');
+    if (raw && !raw.includes('<')) return raw.replace(/\/$/, '');
+  }
+  return '';
+}
+
+/**
+ * Parse the Anubis challenge embedded in a challenge shell page.
+ * @returns {{id:string, randomData:string, difficulty:number, algorithm:string,
+ *            method:string, extensions:string[], basePrefix:string}|null}
+ */
+function parseAnubisChallenge(html) {
+  if (!html) return null;
+
+  const elementText = extractElementTextById(html, 'anubis_challenge');
+  if (elementText) {
+    try {
+      const data = JSON.parse(decodeBasicHtmlEntities(elementText.trim()));
+      const challenge = data.challenge || {};
+      const rules = data.rules || {};
+      if (challenge.randomData && challenge.id) {
+        return {
+          id: String(challenge.id),
+          randomData: String(challenge.randomData),
+          difficulty: parseInt(rules.difficulty ?? challenge.difficulty ?? 0, 10) || 0,
+          algorithm: String(rules.algorithm || challenge.method || 'fast'),
+          method: String(challenge.method || rules.algorithm || 'fast'),
+          extensions: Array.isArray(challenge.extensions) ? challenge.extensions : [],
+          basePrefix: parseAnubisBasePrefix(html),
+        };
+      }
+    } catch (_) {
+      // Fall through to the field-level regex extraction below.
+    }
+  }
+
+  const body = String(html);
+  const randomData = body.match(/"randomData"\s*:\s*"([^"]+)"/)?.[1];
+  const id = body.match(/"id"\s*:\s*"([0-9a-fA-F][0-9a-fA-F-]{15,})"/)?.[1];
+  if (!randomData || !id) return null;
+  const difficultyMatch = body.match(/"difficulty"\s*:\s*(\d+)/);
+  const algorithm =
+    body.match(/"algorithm"\s*:\s*"([^"]+)"/)?.[1] ||
+    body.match(/"method"\s*:\s*"([^"]+)"/)?.[1] ||
+    'fast';
+  return {
+    id: String(id),
+    randomData: String(randomData),
+    difficulty: difficultyMatch ? parseInt(difficultyMatch[1], 10) : 0,
+    algorithm: String(algorithm),
+    method: String(algorithm),
+    extensions: [],
+    basePrefix: parseAnubisBasePrefix(html),
+  };
+}
+
+function getSetCookieList(headers) {
+  if (!headers) return [];
+  try {
+    if (typeof headers.getSetCookie === 'function') {
+      const values = headers.getSetCookie();
+      if (Array.isArray(values)) return values;
+    }
+  } catch (_) {}
+  try {
+    const single = typeof headers.get === 'function' ? headers.get('set-cookie') : null;
+    if (!single) return [];
+    // Split a combined header without breaking Expires=Wed, 21 Oct ... dates:
+    // a new cookie starts at a comma followed by a token and "=".
+    return single
+      .split(/,\s*(?=[A-Za-z0-9_\-\.]+\s*=)/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  } catch (_) {
+    return [];
+  }
+}
+
+function anubisJarForOrigin(origin) {
+  let jar = anubisCookieCache.get(origin);
+  if (jar && jar.expiresAt <= Date.now()) {
+    anubisCookieCache.delete(origin);
+    jar = null;
+  }
+  if (!jar) {
+    jar = { cookies: new Map(), expiresAt: Date.now() + ANUBIS_DEFAULT_COOKIE_TTL_MS };
+    anubisCookieCache.set(origin, jar);
+  }
+  return jar;
+}
+
+function captureAnubisCookies(origin, setCookieList) {
+  if (!origin || !Array.isArray(setCookieList) || setCookieList.length === 0) return;
+  const jar = anubisJarForOrigin(origin);
+  let maxAgeMs = null;
+  for (const raw of setCookieList) {
+    const pair = String(raw).split(';')[0];
+    const eq = pair.indexOf('=');
+    if (eq <= 0) continue;
+    const name = pair.slice(0, eq).trim();
+    const value = pair.slice(eq + 1).trim();
+    if (!name) continue;
+    if (value === '' && /max-age\s*=\s*0/i.test(raw)) {
+      jar.cookies.delete(name);
+      continue;
+    }
+    jar.cookies.set(name, value);
+    const maxAge = String(raw).match(/max-age\s*=\s*(\d+)/i);
+    if (maxAge) maxAgeMs = parseInt(maxAge[1], 10) * 1000;
+  }
+  jar.expiresAt =
+    Date.now() + (maxAgeMs ? Math.min(maxAgeMs, ANUBIS_MAX_COOKIE_TTL_MS) : ANUBIS_DEFAULT_COOKIE_TTL_MS);
+}
+
+function anubisCookieHeader(origin) {
+  const jar = anubisCookieCache.get(origin);
+  if (!jar || jar.expiresAt <= Date.now()) return '';
+  return [...jar.cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+function withAnubisLock(origin, fn) {
+  const previous = anubisLocks.get(origin) || Promise.resolve();
+  let release;
+  const current = previous.then(
+    () =>
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+  );
+  anubisLocks.set(origin, current);
+  return previous
+    .catch(() => {})
+    .then(fn)
+    .finally(() => {
+      if (release) release();
+      if (anubisLocks.get(origin) === current) anubisLocks.delete(origin);
+    });
+}
+
+async function sha256Bytes(text) {
+  const subtle = globalThis.crypto && globalThis.crypto.subtle;
+  if (!subtle || typeof subtle.digest !== 'function') {
+    throw new Error('WebCrypto subtle.digest is not available in this runtime');
+  }
+  const input = typeof text === 'string' ? new TextEncoder().encode(text) : text;
+  return new Uint8Array(await subtle.digest('SHA-256', input));
+}
+
+function bytesToHex(bytes) {
+  let hex = '';
+  for (const byte of bytes) hex += byte.toString(16).padStart(2, '0');
+  return hex;
+}
+
+function hasLeadingZeroNibbles(bytes, difficulty) {
+  const fullBytes = Math.floor(difficulty / 2);
+  for (let i = 0; i < fullBytes; i += 1) {
+    if (bytes[i] !== 0) return false;
+  }
+  if (difficulty % 2 === 1 && (bytes[fullBytes] >> 4) !== 0) return false;
+  return true;
+}
+
+/**
+ * Solve the "fast" Anubis proof-of-work: smallest nonce >= 0 whose
+ * sha256(randomData + nonce) hex starts with `difficulty` zeros.
+ * Single-threaded nonce search (0, 1, 2, ...), time-capped.
+ */
+async function solveAnubisFast(randomData, difficulty, options = {}) {
+  const maxMs = options.maxMs ?? ANUBIS_SOLVE_MAX_MS;
+  const startedAt = Date.now();
+  const encoder = new TextEncoder();
+
+  for (let nonce = 0; ; nonce += 1) {
+    const digest = await sha256Bytes(encoder.encode(`${randomData}${nonce}`));
+    if (hasLeadingZeroNibbles(digest, difficulty)) {
+      return { nonce, hash: bytesToHex(digest), elapsedMs: Date.now() - startedAt };
+    }
+    if ((nonce & 511) === 511 && Date.now() - startedAt > maxMs) {
+      debugLog('FETCH', `anubis PoW solve exceeded ${maxMs}ms budget at difficulty=${difficulty}`, { nonce });
+      return null;
+    }
+  }
+}
+
+/**
+ * Solve one parsed Anubis challenge and submit it to pass-challenge.
+ * Merges the issued cookies into the per-origin jar.
+ * @returns {Promise<{location:string|null, cookieHeader:string}|null>}
+ */
+async function solveAnubisChallenge(html, pageUrl, options = {}) {
+  const parsed = parseAnubisChallenge(html);
+  if (!parsed) {
+    debugLog('FETCH', 'anubis challenge JSON not found in challenge shell');
+    return null;
+  }
+  if (parsed.algorithm !== 'fast' && parsed.method !== 'fast') {
+    debugLog('FETCH', `unsupported anubis algorithm "${parsed.algorithm}"; falling back to fetcher/proxy path`);
+    return null;
+  }
+  if (parsed.extensions && parsed.extensions.length > 0) {
+    debugLog('FETCH', `unsupported anubis challenge extensions: ${parsed.extensions.join(', ')}`);
+    return null;
+  }
+
+  let origin;
+  try {
+    origin = new URL(pageUrl).origin;
+  } catch (_) {
+    return null;
+  }
+
+  const solution = await solveAnubisFast(parsed.randomData, parsed.difficulty, {
+    maxMs: options.maxMs,
+  });
+  if (!solution) return null;
+
+  const passUrl = new URL(`${parsed.basePrefix}/.within.website/x/cmd/anubis/api/pass-challenge`, origin);
+  passUrl.searchParams.set('id', parsed.id);
+  passUrl.searchParams.set('response', solution.hash);
+  passUrl.searchParams.set('nonce', String(solution.nonce));
+  passUrl.searchParams.set('redir', String(pageUrl));
+  passUrl.searchParams.set('elapsedTime', String(solution.elapsedMs));
+
+  const fetchImpl = options.fetchImpl || globalThis.fetch;
+  const headers = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+  };
+  const cookieHeader = options.cookieHeader ?? anubisCookieHeader(origin);
+  if (cookieHeader) headers.Cookie = cookieHeader;
+
+  const resp = await fetchImpl(passUrl.toString(), { headers, redirect: 'manual' });
+  captureAnubisCookies(origin, getSetCookieList(resp && resp.headers));
+
+  const isRedirect = resp && [301, 302, 303, 307, 308].includes(resp.status);
+  if (!isRedirect) {
+    debugLog('FETCH', `anubis pass-challenge returned status ${resp && resp.status}, expected redirect`);
+    return null;
+  }
+
+  const location = resp.headers && typeof resp.headers.get === 'function' ? resp.headers.get('location') : null;
+  let resolvedLocation = pageUrl;
+  if (location) {
+    try {
+      resolvedLocation = new URL(location, pageUrl).toString();
+    } catch (_) {}
+  }
+  debugLog('FETCH', `anubis challenge solved (difficulty=${parsed.difficulty}, nonce=${solution.nonce})`, {
+    origin,
+  });
+  return { location: resolvedLocation, cookieHeader: anubisCookieHeader(origin) };
+}
+
+/**
+ * Fetch a URL through the Anubis gate natively: plain fetch, and whenever
+ * a challenge shell comes back, solve its proof-of-work, submit it and
+ * retry with the issued auth cookie. Handles mirror redirects between
+ * hops. Returns the same shape as fetchHtmlContent results, or the last
+ * challenge response when solving is unsupported/failed.
+ */
+async function fetchWithAnubisSolver(requestUrl, options = {}) {
+  let origin;
+  try {
+    origin = new URL(requestUrl).origin;
+  } catch (_) {
+    return null;
+  }
+
+  return withAnubisLock(origin, async () => {
+    const fetchImpl = options.fetchImpl || globalThis.fetch;
+    let currentUrl = String(requestUrl);
+    captureAnubisCookies(origin, options.initialSetCookies || []);
+
+    for (let hop = 0; hop < 6; hop += 1) {
+      let currentOrigin = origin;
+      try {
+        currentOrigin = new URL(currentUrl).origin;
+      } catch (_) {}
+
+      const headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+      };
+      const cookieHeader = anubisCookieHeader(currentOrigin);
+      if (cookieHeader) headers.Cookie = cookieHeader;
+
+      let resp;
+      try {
+        resp = await fetchImpl(currentUrl, { headers, redirect: 'manual' });
+      } catch (err) {
+        debugLog('FETCH', `anubis-aware fetch failed for ${sanitizeUrlForLog(currentUrl)}: ${err.message}`);
+        return null;
+      }
+
+      captureAnubisCookies(currentOrigin, getSetCookieList(resp && resp.headers));
+      const status = resp && resp.status;
+      const contentType = resp && resp.headers && typeof resp.headers.get === 'function'
+        ? resp.headers.get('content-type')
+        : null;
+
+      if ([301, 302, 303, 307, 308].includes(status)) {
+        const location = resp.headers && typeof resp.headers.get === 'function' ? resp.headers.get('location') : null;
+        if (!location) return { html: '', status, finalUrl: currentUrl, contentType };
+        try {
+          currentUrl = new URL(location, currentUrl).toString();
+        } catch (_) {
+          return { html: '', status, finalUrl: currentUrl, contentType };
+        }
+        continue;
+      }
+
+      let html = '';
+      try {
+        html = resp && typeof resp.text === 'function' ? await resp.text() : '';
+      } catch (err) {
+        debugLog('FETCH', `reading anubis-aware response failed: ${err.message}`);
+        return null;
+      }
+
+      if (!isAnubisChallengePage(html)) {
+        return { html, status, finalUrl: currentUrl, contentType };
+      }
+
+      const solved = await solveAnubisChallenge(html, currentUrl, {
+        fetchImpl,
+        cookieHeader: anubisCookieHeader(currentOrigin),
+        maxMs: options.maxMs,
+      }).catch((err) => {
+        debugLog('FETCH', `anubis solve failed: ${err.message}`);
+        return null;
+      });
+
+      if (!solved) {
+        return { html, status, finalUrl: currentUrl, contentType };
+      }
+      currentUrl = solved.location || currentUrl;
+    }
+
+    debugLog('FETCH', `anubis-aware fetch exceeded hop limit for ${sanitizeUrlForLog(requestUrl)}`);
+    return null;
+  });
+}
+
 /**
  * Fetch and parse a page with detailed diagnostics
  */
@@ -705,14 +1123,13 @@ async function fetchPage(url) {
     }
 
     // Anubis (Techaro) proof-of-work gate in front of the HTML pages.
-    // A plain HTTP fetch receives the JS challenge shell instead of the
-    // page, so parsing or caching it would silently yield zero streams.
-    // The /quick-search API is NOT gated; only the content pages are.
-    // The fetcher configured as BASE_URL must pass the challenge (e.g. the
-    // film2med-proxy service that renders/caches upstream pages) - a
-    // headless browser cannot run inside the Cloudflare Worker hot path.
+    // fetchHtmlContent() already attempts the Worker-native PoW solve
+    // (see fetchWithAnubisSolver); reaching this point means the solve
+    // was unsupported (e.g. "slow" algorithm/extensions) or failed.
+    // Never parse or cache the challenge shell as content. The
+    // /quick-search API is NOT gated; only the content pages are.
     if (isAnubisChallengePage(bodyStr)) {
-      debugLog('FETCH', `anubis challenge detected - upstream page was not served; BASE_URL must point to a fetcher that passes Anubis`, { url: sanitizeUrlForLog(url) });
+      debugLog('FETCH', `anubis challenge detected - PoW solve unsupported/failed; fall back to a fetcher that passes Anubis (fetcher.js or BASE_URL proxy)`, { url: sanitizeUrlForLog(url) });
       return null;
     }
 
@@ -1954,6 +2371,11 @@ module.exports = {
   resolveViaQuickSearch,
   fetchPage,
   isAnubisChallengePage,
+  parseAnubisChallenge,
+  solveAnubisFast,
+  solveAnubisChallenge,
+  fetchWithAnubisSolver,
+  anubisCookieCache,
   extractMovieStreams,
   extractSeriesStreams,
   extractSeriesStreamsByFilename,

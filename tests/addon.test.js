@@ -372,3 +372,163 @@ describe('Series Extraction From Rendered Page (The Gilded Age)', () => {
     assert.strictEqual(addon.isAnubisChallengePage(null), false);
   });
 });
+
+describe('Worker-Native Anubis PoW Solver', () => {
+  const crypto = require('node:crypto');
+
+  const CHALLENGE_ID = '01a29a5b-4e13-791f-8249-1379466ac169';
+  const RANDOM_DATA = 'deadbeefcafe1234randomdata';
+  const PAGE_URL = 'https://www.f2my.top/series/the-gilded-age/';
+
+  const challengeJson = {
+    rules: { algorithm: 'fast', difficulty: 2 },
+    challenge: {
+      issuedAt: '2026-12-22T00:16:44+03:30',
+      metadata: { Referer: '', 'User-Agent': 'test-agent' },
+      id: CHALLENGE_ID,
+      method: 'fast',
+      randomData: RANDOM_DATA,
+      difficulty: 2,
+      spent: false,
+      extensions: null,
+    },
+  };
+
+  const challengeHtml = `<html><body>
+    <h1>در حال بررسی مرورگر شما</h1>
+    <script id="anubis_version" type="application/json">"v1.28.2"</script>
+    <script id="anubis_base_prefix" type="application/json">""</script>
+    <script id="anubis_challenge" type="application/json">${JSON.stringify(challengeJson)}</script>
+    <script id="anubis-main" defer type="module" src="/.within.website/x/cmd/anubis/static/js/main.mjs?cacheBuster=v1.28.2"></script>
+    </body></html>`;
+
+  const realHtml = '<html><body><div id="downloads"><a href="https://cdn.example.top/S01/The.Gilded.Age.S01E01.1080p.WEB-DL.mkv?v=1">قسمت 01</a></div></body></html>';
+
+  function sha256Hex(text) {
+    return crypto.createHash('sha256').update(text).digest('hex');
+  }
+
+  function fakeResponse(status, body, headersMap = {}) {
+    const lower = {};
+    for (const [k, v] of Object.entries(headersMap)) lower[k.toLowerCase()] = v;
+    return {
+      status,
+      headers: {
+        get: (name) => lower[String(name).toLowerCase()] ?? null,
+        getSetCookie: () => lower['set-cookie'] || [],
+      },
+      text: async () => body,
+    };
+  }
+
+  test('parseAnubisChallenge reads the embedded challenge element', () => {
+    const parsed = addon.parseAnubisChallenge(challengeHtml);
+    assert.ok(parsed);
+    assert.strictEqual(parsed.id, CHALLENGE_ID);
+    assert.strictEqual(parsed.randomData, RANDOM_DATA);
+    assert.strictEqual(parsed.difficulty, 2);
+    assert.strictEqual(parsed.algorithm, 'fast');
+    assert.strictEqual(parsed.basePrefix, '');
+    assert.deepStrictEqual(parsed.extensions, []);
+  });
+
+  test('parseAnubisChallenge falls back to field extraction without the element', () => {
+    const bare = `<html><body><script>${JSON.stringify(challengeJson)}</script></body></html>`;
+    const parsed = addon.parseAnubisChallenge(bare);
+    assert.ok(parsed);
+    assert.strictEqual(parsed.id, CHALLENGE_ID);
+    assert.strictEqual(parsed.randomData, RANDOM_DATA);
+    assert.strictEqual(parsed.difficulty, 2);
+  });
+
+  test('solveAnubisFast finds the smallest nonce with the required leading zeros', async () => {
+    const solution = await addon.solveAnubisFast(RANDOM_DATA, 2);
+    assert.ok(solution);
+    assert.ok(solution.hash.startsWith('00'));
+    assert.strictEqual(solution.hash, sha256Hex(`${RANDOM_DATA}${solution.nonce}`));
+    for (let n = 0; n < solution.nonce; n += 1) {
+      assert.ok(!sha256Hex(`${RANDOM_DATA}${n}`).startsWith('00'), `nonce ${n} must not already satisfy difficulty`);
+    }
+  });
+
+  test('solveAnubisChallenge submits a valid pass-challenge request', async () => {
+    addon.anubisCookieCache.clear();
+    let passUrl = null;
+    const fetchImpl = async (url) => {
+      passUrl = new URL(url);
+      return fakeResponse(302, '', {
+        location: PAGE_URL,
+        'set-cookie': ['techaro.lol-anubis=AUTH_JWT_VALUE; Path=/; HttpOnly; Max-Age=604800'],
+      });
+    };
+
+    const solved = await addon.solveAnubisChallenge(challengeHtml, PAGE_URL, {
+      fetchImpl,
+      cookieHeader: `techaro.lol-anubis-cookie-verification=${CHALLENGE_ID}`,
+    });
+
+    assert.ok(solved);
+    assert.strictEqual(solved.location, PAGE_URL);
+    assert.ok(solved.cookieHeader.includes('techaro.lol-anubis=AUTH_JWT_VALUE'));
+    assert.strictEqual(passUrl.pathname, '/.within.website/x/cmd/anubis/api/pass-challenge');
+    assert.strictEqual(passUrl.searchParams.get('id'), CHALLENGE_ID);
+    assert.strictEqual(passUrl.searchParams.get('redir'), PAGE_URL);
+    assert.ok(/^\d+$/.test(passUrl.searchParams.get('elapsedTime')));
+    const nonce = passUrl.searchParams.get('nonce');
+    const response = passUrl.searchParams.get('response');
+    assert.strictEqual(response, sha256Hex(`${RANDOM_DATA}${nonce}`));
+    assert.ok(response.startsWith('00'));
+  });
+
+  test('fetchWithAnubisSolver goes challenge -> pass -> real page, then reuses the auth cookie', async () => {
+    addon.anubisCookieCache.clear();
+    let passCalls = 0;
+    const pageCallsWithAuth = [];
+    const fetchImpl = async (url, options = {}) => {
+      const target = String(url);
+      const cookie = (options.headers && options.headers.Cookie) || '';
+      if (target.includes('/api/pass-challenge')) {
+        passCalls += 1;
+        assert.ok(cookie.includes(`techaro.lol-anubis-cookie-verification=${CHALLENGE_ID}`), 'pass-challenge must echo the test cookie');
+        return fakeResponse(302, '', {
+          location: PAGE_URL,
+          'set-cookie': ['techaro.lol-anubis=AUTH_JWT_VALUE; Path=/; HttpOnly; Max-Age=604800'],
+        });
+      }
+      if (cookie.includes('techaro.lol-anubis=AUTH_JWT_VALUE')) {
+        pageCallsWithAuth.push(target);
+        return fakeResponse(200, realHtml, { 'content-type': 'text/html; charset=utf-8' });
+      }
+      return fakeResponse(200, challengeHtml, {
+        'content-type': 'text/html; charset=utf-8',
+        'set-cookie': [`techaro.lol-anubis-cookie-verification=${CHALLENGE_ID}; Path=/; HttpOnly`],
+      });
+    };
+
+    const first = await addon.fetchWithAnubisSolver(PAGE_URL, { fetchImpl });
+    assert.ok(first);
+    assert.strictEqual(first.html, realHtml);
+    assert.strictEqual(first.status, 200);
+    assert.strictEqual(passCalls, 1);
+
+    // Second fetch: cached auth cookie, no new challenge/pass round-trip.
+    const second = await addon.fetchWithAnubisSolver(PAGE_URL, { fetchImpl });
+    assert.strictEqual(second.html, realHtml);
+    assert.strictEqual(passCalls, 1);
+    assert.ok(pageCallsWithAuth.length >= 2);
+  });
+
+  test('unsupported (slow) algorithm is refused without calling pass-challenge', async () => {
+    addon.anubisCookieCache.clear();
+    let fetchCalls = 0;
+    const slowHtml = challengeHtml.replace('"algorithm":"fast"', '"algorithm":"slow"').replace('"method":"fast"', '"method":"slow"');
+    const solved = await addon.solveAnubisChallenge(slowHtml, PAGE_URL, {
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return fakeResponse(302, '', { location: PAGE_URL });
+      },
+    });
+    assert.strictEqual(solved, null);
+    assert.strictEqual(fetchCalls, 0);
+  });
+});

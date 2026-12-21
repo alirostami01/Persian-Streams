@@ -1,6 +1,11 @@
 /**
  * Persian Streams - Anubis-passing upstream fetcher
  *
+ * FALLBACK path: addon.js now also solves the "fast" (SHA-256) Anubis
+ * proof-of-work natively inside the Worker/Node runtime (see
+ * fetchWithAnubisSolver in addon.js), so this fetcher is only needed
+ * when the site switches to an unsupported challenge (e.g. "slow").
+ *
  * Runs on a local machine / VPS (Node.js), NOT in the Cloudflare Worker.
  * It sits between addon.js and the source site:
  *

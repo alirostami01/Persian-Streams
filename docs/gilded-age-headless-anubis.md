@@ -9,8 +9,10 @@
 |---|---|
 | fetch ساده (axios/Cheerio) مستقیم از `f2my.top` | ❌ فقط صفحه‌ی چالش Anubis برمی‌گردد؛ هیچ لینکی در HTML نیست |
 | مرورگر Headless روی لوکال/VPS (Playwright/Puppeteer) | ✅ ممکن است — چالش Proof-of-Work خودکار رد می‌شود و لینک‌ها در DOM حاضرند |
-| مرورگر Headless داخل Cloudflare Worker (مسیر تولید افزونه) | ❌ ممکن نیست — Worker مرورگر ندارد و نباید هم داشته باشد |
-| روش درست برای این پروژه | ✅ صفحه از یک fetcher عبوردهنده‌ی Anubis (پروکسی `film2med-proxy.vercel.app` که در `BASE_URL` تنظیم شده) گرفته می‌شود و افزونه با Cheerio آن را parse می‌کند؛ استخراج سریال حالا علاوه بر selectorهای قدیمی، بر اساس نام فایل (`SxxEyy`) هم کار می‌کند |
+| مرورگر Headless داخل Cloudflare Worker | ❌ ممکن نیست — Worker مرورگر ندارد |
+| **حل مستقیم Proof-of-Work داخل Worker** (WebCrypto) | ✅ **روش اصلی فعلی افزونه است** — بدون VPS و بدون مرورگر: nonce پیدا می‌شود، به `pass-challenge` ارسال می‌شود، کوکی auth گرفته و صفحه با همان کوکی واکشی می‌شود |
+| fetcher جداگانه روی VPS/لوکال (`fetcher.js`) | ✅ fallback برای الگوریتم‌های پشتیبانی‌نشده (`slow`/extensions) |
+| روش درست برای این پروژه | ✅ حل PoW داخل `addon.js` (`fetchWithAnubisSolver`) + استخراج سریال بر اساس نام فایل (`SxxEyy`)؛ `BASE_URL` می‌تواند مستقیماً منبع باشد و fetcher فقط در صورت نیاز در مسیر می‌ماند |
 
 ## شواهد
 
@@ -43,16 +45,40 @@
 - پارامتر `?v=` در هر بارگذاری عوض می‌شود؛ برای dedup باید pathname ملاک باشد
   (در `worker.js` همین کار انجام می‌شود).
 
-### ۳. چرا Headless داخل Worker نه؟
+### ۳. چرا Headless داخل Worker نه؟ ولی PoW solver چرا بله؟
 
 - Cloudflare Workers باینری مرورگر، Playwright یا Puppeteer ندارد؛ محدودیت CPU/حافظه
-  و زمان پاسخ Stremio هم با launch مرورگر + حل PoW سازگار نیست.
+  و زمان پاسخ Stremio هم با launch مرورگر سازگار نیست.
   (Cloudflare Browser Rendering محصول جداگانه و پولی است و برای مسیر داغ افزونه
   توجیه ندارد.)
-- Headless جای درستش **لایه‌ی fetcher** است: یک سرویس جدا (مثل همان پروکسی Vercel
-  که `BASE_URL` به آن اشاره می‌کند) چالش را یک‌بار رد می‌کند، HTML را کش می‌کند و
-  افزونه فقط HTTP ساده می‌زند. کوکی Anubis به IP/User-Agent همان context
-  گره خورده و منقضی می‌شود؛ پس fetcher باید context مرورگر را زنده نگه دارد.
+- اما چالش Anubis از نوع «fast» فقط یک SHA-256 روی `randomData + nonce` است و
+  خودِ سرور هم دقیقاً همین را validate می‌کند (سورس رسمی TecharoHQ/anubis
+  v1.28.2: `lib/challenge/proofofwork` و `web/js/worker/sha256.ts`). پس Worker با
+  WebCrypto همان محاسبه را انجام می‌دهد: nonce با `difficulty` تا صفر ابتدایی →
+  `GET /.within.website/x/cmd/anubis/api/pass-challenge?id&response&nonce&redir&elapsedTime`
+  با کوکی تست → دریافت کوکی auth (`techaro.lol-anubis`، JWT با اعتبار ~۷ روز) →
+  واکشی صفحه با همان کوکی. نمونه‌ی زنده‌ی این سایت `difficulty=2` است (~۲۵۶ تلاش
+  موردانتظار، چند ده میلی‌ثانیه). جزئیات پیاده‌سازی در بخش «حل PoW داخل Worker» در
+  ادامه آمده است.
+
+### ۴. حل PoW داخل Worker (پیاده‌سازی فعلی، بدون VPS)
+
+`fetchWithAnubisSolver()` در `addon.js` (فراخوانی از `fetchHtmlContent`):
+
+1. fetch ساده؛ اگر پوسته‌ی چالش برگشت، JSON از المنت `#anubis_challenge` پارس می‌شود
+   (`parseAnubisChallenge` + fallback فیلدی).
+2. `solveAnubisFast`: کوچک‌ترین nonce با هش دارای `difficulty` صفر ابتدایی؛ سقف زمانی ۸ ثانیه.
+3. ارسال به `pass-challenge` همراه کوکی تست؛ کوکی auth در jar به‌ازای origin کش می‌شود
+   (حافظه‌ی isolate، پیش‌فرض ۶ ساعت / حداکثر ۷ روز بر اساس Max-Age) و درخواست‌های
+   موازی با یک lock per-origin سریالی می‌شوند.
+4. صفحه با کوکی auth گرفته می‌شود؛ اگر کوکی منقضی/رد شود، چالش جدید خودکار دوباره حل می‌شود.
+   ریدایرکت بین mirrorها (`f2my.top` ⇄ `myf2ms.top`) در حلقه‌ی fetch مدیریت می‌شود.
+
+محدودیت‌ها: فقط الگوریتم `fast`؛ اگر سایت روزی به `slow` (Argon2/WASM) یا extension
+ها سوئیچ کند، solver با لاگ واضح کنار می‌رود و `fetcher.js`/پروکسی fallback است.
+تست‌ها: `tests/addon.test.js` ← «Worker-Native Anubis PoW Solver» (پارس، حل nonce در
+برابر هش واقعی، فرم دقیق درخواست pass-challenge، و سناریوی کامل challenge →
+pass → صفحه واقعی با stub، به‌علاوه‌ی تست یکپارچه با سرور mock محلی).
 
 ## استخراج درست لینک‌ها در افزونه
 
@@ -73,9 +99,11 @@
 قبلی برای صفحات قدیمی دست‌نخورده می‌ماند. تست‌ها:
 `tests/addon.test.js` ← بخش «Series Extraction From Rendered Page (The Gilded Age)».
 
-## پیاده‌سازی انجام‌شده: `fetcher.js`
+## پیاده‌سازی انجام‌شده: `fetcher.js` (fallback، وقتی solver داخلی کافی نیست)
 
-کد کامل در فایل [`../fetcher.js`](../fetcher.js) ریشه‌ی ریپو پیاده‌سازی شده است
+مسیر اصلی حل چالش حالا داخل خود افزونه است (`fetchWithAnubisSolver` در `addon.js`،
+بخش ۴ بالا). `fetcher.js` برای حالت‌های unsupported (الگوریتم `slow`، extensionها)
+یا وقتی `BASE_URL` پروکسی است باقی مانده است. کد کامل در فایل [`../fetcher.js`](../fetcher.js) ریشه‌ی ریپو پیاده‌سازی شده است
 (`npm run fetcher`): fetch ساده → تشخیص پوسته‌ی Anubis → fallback به یک
 Chromium هدلسِ Playwright با context ماندگار (کوکی Anubis در همان context
 می‌ماند)، صبر برای حذف UI چالش، بازگشت HTML رندرشده و کش درون‌حافظه‌ای
@@ -130,6 +158,8 @@ await browser.close();
    باید پوسته‌ی چالش را نشان دهد، در حالی که اسکریپت بالا لینک‌های `.mkv` را چاپ
    می‌کند.
 
-> نکته: سایت عمداً ضدبات است (Anubis). دور زدن چالش با حل دستی Proof-of-Work
-> داخل افزونه شکننده و وابسته به نسخه‌ی Anubis/IP است؛ به همین دلیل راه‌حل این
-> پروژه واگذاری واکشی به fetcher است، نه جاسازی مرورگر یا PoW-solver در افزونه.
+> نکته: سایت عمداً ضدبات است (Anubis). حل Proof-of-Work در این پروژه دقیقاً بر
+> اساس پروتکل v1.28.2 رسمی پیاده شده و فقط به مسیر `fast` محدود است؛ اگر نسخه/
+> الگوریتم سایت عوض شود، solver کنار می‌رود و مسیر fetcher (`fetcher.js`) یا پروکسی
+> (`BASE_URL`) fallback باقی می‌ماند. کوکی auth به IP/User-Agent گره خورده، پس
+> User-Agent در همه‌ی گام‌ها ثابت نگه داشته شده است.

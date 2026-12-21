@@ -232,9 +232,11 @@ npx wrangler dev
 # Manifest: http://localhost:8787/streams/manifest.json
 ```
 
-#### عبور از چالش Anubis با fetcher مرورگر (`fetcher.js`)
+#### عبور از چالش Anubis (حل داخلی در Worker، بدون VPS) + fetcher اختیاری
 
-صفحات HTML منبع پشت چالش Proof-of-Work مرورگری **Anubis** هستند؛ fetch ساده فقط پوسته‌ی چالش می‌گیرد. فایل `fetcher.js` یک سرویس کوچک Node است که روی لوکال/VPS اجرا می‌شود: اول fetch ساده می‌زند، و اگر چالش Anubis برگشت همان صفحه را در Chromium هدلس (Playwright) باز می‌کند — مرورگر واقعی چالش را رد می‌کند و کوکی در context می‌ماند — سپس HTML رندرشده را برمی‌گرداند و کش می‌کند. افزونه هیچ تغییری لازم ندارد؛ فقط `BASE_URL` به این fetcher اشاره می‌کند.
+صفحات HTML منبع پشت چالش Proof-of-Work مرورگری **Anubis** هستند؛ fetch ساده فقط پوسته‌ی چالش می‌گیرد. افزونه حالا چالش از نوع `fast` (SHA-256) را **داخل خود Worker/Node** حل می‌کند — بدون مرورگر و بدون سرور جدا: nonce با `difficulty` تا صفر ابتدایی پیدا می‌شود (`solveAnubisFast`)، به `/.within.website/x/cmd/anubis/api/pass-challenge` ارسال می‌شود و صفحه با کوکی auth برگشتی واکشی و کش می‌شود. یعنی `BASE_URL` می‌تواند مستقیماً آدرس منبع باشد و نیازی به VPS نیست.
+
+اگر روزی الگوریتم سایت به `slow`/extension تغییر کند، solver کنار می‌رود و فایل `fetcher.js` به‌عنوان fallback می‌تواند روی لوکال/VPS با Chromium هدلس (Playwright) همان کار را انجام دهد و به‌عنوان `BASE_URL` افزونه قرار گیرد:
 
 ```bash
 # یک بار روی هاستِ fetcher (لوکال یا VPS):
@@ -455,7 +457,7 @@ PORT=8001 npm start
 
 ### در لاگ `anubis challenge detected` می‌بینم
 
-صفحات HTML منبع پشت چالش Proof-of-Work مرورگری **Anubis** هستند (ولی `/quick-search` نیست). fetch ساده به‌جای صفحه، پوسته‌ی چالش می‌گیرد و افزونه آن را parse یا کش نمی‌کند. راه‌حل، اجرای `fetcher.js` روی لوکال/VPS است (بخش «عبور از چالش Anubis با fetcher مرورگر»): fetcher با Chromium هدلس چالش را رد می‌کند، HTML را کش می‌کند و افزونه با `BASE_URL` به آن وصل می‌شود؛ یا از پروکسی آماده‌ای مثل `film2med-proxy.vercel.app` استفاده کنید. مرورگر Headless داخل Cloudflare Worker قابل اجرا نیست. جزئیات بررسی: [docs/gilded-age-headless-anubis.md](docs/gilded-age-headless-anubis.md)
+صفحات HTML منبع پشت چالش Proof-of-Work مرورگری **Anubis** هستند (ولی `/quick-search` نیست). افزونه چالش `fast` را داخل Worker/Node حل می‌کند (SHA-256 → `pass-challenge` → کوکی auth) و صفحه‌ی واقعی را واکشی می‌کند؛ نیازی به VPS نیست. اگر در لاگ پیام `PoW solve unsupported/failed` دیدید (مثلاً تغییر الگوریتم به `slow`)، یا `fetcher.js` را روی لوکال/VPS اجرا و `BASE_URL` را به آن بدهید، یا از پروکسی آماده‌ای مثل `film2med-proxy.vercel.app` استفاده کنید. مرورگر Headless داخل Cloudflare Worker قابل اجرا نیست، ولی solver داخلی نیازی به مرورگر ندارد. جزئیات بررسی: [docs/gilded-age-headless-anubis.md](docs/gilded-age-headless-anubis.md)
 
 ### در لاگ خطای `TypeError: $ is not a function` می‌بینم
 
