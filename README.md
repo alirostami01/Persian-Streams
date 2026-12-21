@@ -232,6 +232,27 @@ npx wrangler dev
 # Manifest: http://localhost:8787/streams/manifest.json
 ```
 
+#### عبور از چالش Anubis (حل داخلی در Worker، بدون VPS) + fetcher اختیاری
+
+صفحات HTML منبع پشت چالش Proof-of-Work مرورگری **Anubis** هستند؛ fetch ساده فقط پوسته‌ی چالش می‌گیرد. افزونه حالا چالش از نوع `fast` (SHA-256) را **داخل خود Worker/Node** حل می‌کند — بدون مرورگر و بدون سرور جدا: nonce با `difficulty` تا صفر ابتدایی پیدا می‌شود (`solveAnubisFast`)، به `/.within.website/x/cmd/anubis/api/pass-challenge` ارسال می‌شود و صفحه با کوکی auth برگشتی واکشی و کش می‌شود. یعنی `BASE_URL` می‌تواند مستقیماً آدرس منبع باشد و نیازی به VPS نیست.
+
+اگر روزی الگوریتم سایت به `slow`/extension تغییر کند، solver کنار می‌رود و فایل `fetcher.js` به‌عنوان fallback می‌تواند روی لوکال/VPS با Chromium هدلس (Playwright) همان کار را انجام دهد و به‌عنوان `BASE_URL` افزونه قرار گیرد:
+
+```bash
+# یک بار روی هاستِ fetcher (لوکال یا VPS):
+npm i playwright && npx playwright install chromium
+
+# اجرای سرویس (پورت 8111):
+npm run fetcher          # یا: PORT=8111 node fetcher.js
+
+# تست خط فرمان (بدون سرور) — لینک‌های یک قسمت:
+node fetcher.js --url https://www.f2my.top/series/the-gilded-age/ --season 1 --episode 1
+# همه‌ی لینک‌های فایل صفحه:
+node fetcher.js --url https://www.f2my.top/series/the-gilded-age/
+```
+
+متغیرهای fetcher: `PORT` (پیش‌فرض `8111`)، `UPSTREAM_BASE_URL` (پیش‌فرض `https://www.f2my.top`)، `HTML_CACHE_TTL_MS` (پیش‌فرض ۱۵ دقیقه)، `API_CACHE_TTL_MS` (پیش‌فرض ۱ دقیقه برای `/quick-search`) و `FETCHER_TOKEN` — اگر ست شود همه‌ی مسیرهای پروکسی نیازمند هدر `x-fetcher-token` می‌شوند؛ fetcher را بدون توکن و عمومی روی اینترنت نگذارید. اتصال افزونهٔ Node: ‏`BASE_URL=http://localhost:8111 npm start`؛ برای Worker باید آدرس عمومی HTTPS همین fetcher در `vars.BASE_URL` تنظیم شود.
+
 ### ۵. نصب در Stremio
 
 **Node:**
@@ -401,7 +422,7 @@ getStreams(type, imdbId, season, episode)
 - افزونه catalog، meta یا subtitle ارائه نمی‌کند؛ فقط resource نوع `stream` دارد.
 - منبع باید خروجی quick-search را به‌صورت آرایه JSON با فیلدهای `imdb_id` و `url` برگرداند.
 - لینک‌های فیلم از `.download-list`، `.download-box` و `.dl-box` خوانده می‌شوند.
-- لینک‌های سریال از `.download-season` و `.series-downloaditems .d-flex` خوانده می‌شوند.
+- لینک‌های سریال ابتدا از `.download-season` و `.series-downloaditems .d-flex` خوانده می‌شوند؛ اگر این ساختار نباشد، لینک مستقیم فایل‌ها بر اساس `SxxEyy` در نام فایل استخراج می‌شود (بدون وابستگی به کلاس‌های تم).
 - کیفیت ابتدا از برچسب متنی صفحه (`کیفیت : ...`) و در نبود آن با heuristic از URL/متن تشخیص داده می‌شود.
 - در صورت خطا یا پیدا نشدن محتوا، پاسخ افزونه `{ "streams": [] }` است.
 - `addon.js` دیگر سرور ندارد؛ `server.js` نقطه ورود Node و `worker.js` نقطه ورود Edge است.
@@ -433,6 +454,10 @@ PORT=8001 npm start
 - خروجی `/quick-search` ممکن است `imdb_id` مطابق نداشته باشد.
 - ساختار HTML صفحه منبع ممکن است تغییر کرده باشد.
 - لاگ‌های سرور را بررسی کنید؛ مراحل `Quick-search`، `Resolved`، `Fetch` و تعداد streamها چاپ می‌شود.
+
+### در لاگ `anubis challenge detected` می‌بینم
+
+صفحات HTML منبع پشت چالش Proof-of-Work مرورگری **Anubis** هستند (ولی `/quick-search` نیست). افزونه چالش `fast` را داخل Worker/Node حل می‌کند (SHA-256 → `pass-challenge` → کوکی auth) و صفحه‌ی واقعی را واکشی می‌کند؛ نیازی به VPS نیست. اگر در لاگ پیام `PoW solve unsupported/failed` دیدید (مثلاً تغییر الگوریتم به `slow`)، یا `fetcher.js` را روی لوکال/VPS اجرا و `BASE_URL` را به آن بدهید، یا از پروکسی آماده‌ای مثل `film2med-proxy.vercel.app` استفاده کنید. مرورگر Headless داخل Cloudflare Worker قابل اجرا نیست، ولی solver داخلی نیازی به مرورگر ندارد. جزئیات بررسی: [docs/gilded-age-headless-anubis.md](docs/gilded-age-headless-anubis.md)
 
 ### در لاگ خطای `TypeError: $ is not a function` می‌بینم
 
