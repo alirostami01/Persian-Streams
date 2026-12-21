@@ -562,12 +562,17 @@ async function fetchHtmlContent(url) {
   // Highly resilient, handles modern HTTP/2, TLS, and huge chunked responses without prematurely aborting
   if (typeof globalThis !== 'undefined' && typeof globalThis.fetch === 'function') {
     try {
+      const requestHeaders = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+      };
+      try {
+        const cachedCookie = anubisCookieHeader(new URL(url).origin);
+        if (cachedCookie) requestHeaders.Cookie = cachedCookie;
+      } catch (_) {}
       const resp = await globalThis.fetch(url, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'en-US,en;q=0.9',
-        }
+        headers: requestHeaders,
       });
       const status = resp.status;
       const finalUrl = resp.url || url;
@@ -583,6 +588,7 @@ async function fetchHtmlContent(url) {
             debugLog('FETCH', 'anubis challenge detected, attempting native PoW solve');
             const solved = await fetchWithAnubisSolver(finalUrl || url, {
               initialSetCookies: getSetCookieList(resp.headers),
+              initialChallengeHtml: html,
             }).catch((err) => {
               debugLog('FETCH', `native anubis solve failed: ${err.message}`);
               return null;
@@ -1020,6 +1026,23 @@ async function fetchWithAnubisSolver(requestUrl, options = {}) {
     const fetchImpl = options.fetchImpl || globalThis.fetch;
     let currentUrl = String(requestUrl);
     captureAnubisCookies(origin, options.initialSetCookies || []);
+
+    // If the caller already fetched the Anubis challenge shell, solve it
+    // immediately instead of making a redundant GET request.
+    if (options.initialChallengeHtml && isAnubisChallengePage(options.initialChallengeHtml)) {
+      const preSolved = await solveAnubisChallenge(options.initialChallengeHtml, currentUrl, {
+        fetchImpl,
+        cookieHeader: anubisCookieHeader(origin),
+        maxMs: options.maxMs,
+      }).catch((err) => {
+        debugLog('FETCH', `initial anubis solve failed: ${err.message}`);
+        return null;
+      });
+      if (!preSolved) {
+        return { html: options.initialChallengeHtml, status: 403, finalUrl: currentUrl, contentType: 'text/html; charset=utf-8' };
+      }
+      currentUrl = preSolved.location || currentUrl;
+    }
 
     for (let hop = 0; hop < 6; hop += 1) {
       let currentOrigin = origin;
