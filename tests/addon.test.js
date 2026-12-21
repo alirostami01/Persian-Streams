@@ -275,3 +275,100 @@ describe('Multi-Level Caching System', () => {
   });
 });
 
+
+describe('Series Extraction From Rendered Page (The Gilded Age)', () => {
+  const cheerio = require('cheerio');
+
+  // Structure observed on the rendered /series/the-gilded-age/ page:
+  // season heading, quality/encoder label block, then one plain anchor per
+  // file ("قسمت NN" -> ".../S01/The.Gilded.Age.S01E01...mkv?v=<random>"),
+  // plus ?playit= online-play anchors that must never become streams.
+  // Deliberately uses NO legacy .download-season/.series-downloaditems classes.
+  const gildedAgeHtml = `
+    <html><body>
+    <div id="downloads">
+      <h3>فصل اول به اتمام رسیده</h3>
+      <div class="quality-group">
+        <div>تعداد قسمت‌ها : 9 کیفیت :WEB-DL 1080p انکودر : Film2Media میانگین حجم : — مشاهده لینک ها</div>
+        <ul>
+          <li><a href="https://www.f2my.top/series/the-gilded-age/?playit=abc123&type=series&id=15190&season=0&episode=0">پخش آنلاین</a>
+              <a href="https://cdn.example.top/yA3f/Series/The.Gilded.Age/S01/The.Gilded.Age.S01E01.1080p.WEB-DL.6CH.Farsi.Sub.Film2Media.mkv?v=229878565777">قسمت 01</a></li>
+          <li><a href="https://www.f2my.top/series/the-gilded-age/?playit=def456&type=series&id=15190&season=0&episode=1">پخش آنلاین</a>
+              <a href="https://cdn.example.top/yA3f/Series/The.Gilded.Age/S01/The.Gilded.Age.S01E02.1080p.WEB-DL.6CH.Farsi.Sub.Film2Media.mkv?v=666668560472">قسمت 02</a></li>
+        </ul>
+      </div>
+      <div class="quality-group">
+        <div>تعداد قسمت‌ها : 9 کیفیت :WEB-DL 480p انکودر : Film2Media میانگین حجم : — مشاهده لینک ها</div>
+        <ul>
+          <li><a href="https://cdn.example.top/yA3f/Series/The.Gilded.Age/S01/The.Gilded.Age.S01E01.480p.WEB-DL.Farsi.Sub.Film2Media.mkv?v=782355820185">قسمت 01</a></li>
+        </ul>
+      </div>
+      <h3>فصل دوم به اتمام رسیده</h3>
+      <div class="quality-group">
+        <div>تعداد قسمت‌ها : 8 کیفیت :WEB-DL 1080p x265 انکودر : PSA میانگین حجم : — مشاهده لینک ها</div>
+        <ul>
+          <li><a href="https://cdn2.example.top/rD7g/Series/The.Gilded.Age/S02/The.Gilded.Age.S02E01.10bit.x265.1080p.WEBRip.6CH.PSA.Farsi.Sub.Film2Media.mkv?v=254255339674">قسمت 01</a></li>
+        </ul>
+      </div>
+    </div>
+    </body></html>`;
+
+  test('extractSeriesStreamsByFilename matches SxxEyy in filename and ignores playit links', () => {
+    const $ = cheerio.load(gildedAgeHtml);
+    const streams = addon.extractSeriesStreamsByFilename($, 1, 1);
+
+    assert.strictEqual(streams.length, 2);
+    assert.ok(streams.every(s => s.url.includes('.mkv')));
+    assert.ok(streams.every(s => !s.url.includes('playit')));
+    assert.ok(streams.some(s => s.url.includes('S01E01.1080p')));
+    assert.ok(streams.some(s => s.url.includes('S01E01.480p')));
+    assert.ok(streams.some(s => s.name.includes('WEB-DL 1080p') && s.title.includes('encoder: Film2Media')));
+    assert.ok(streams.some(s => s.name.includes('WEB-DL 480p')));
+  });
+
+  test('filename fallback returns no streams for other seasons/episodes', () => {
+    const $ = cheerio.load(gildedAgeHtml);
+    assert.strictEqual(addon.extractSeriesStreamsByFilename($, 1, 9).length, 0);
+    const s2e1 = addon.extractSeriesStreamsByFilename($, 2, 1);
+    assert.strictEqual(s2e1.length, 1);
+    assert.ok(s2e1[0].url.includes('S02E01'));
+    assert.ok(s2e1[0].name.includes('WEB-DL 1080p x265'));
+    assert.ok(s2e1[0].title.includes('encoder: PSA'));
+  });
+
+  test('extractSeriesStreams falls back to filename matching when legacy classes are absent', async () => {
+    const $ = cheerio.load(gildedAgeHtml);
+    const streams = await addon.extractSeriesStreams($, 1, 2);
+    assert.strictEqual(streams.length, 1);
+    assert.ok(streams[0].url.includes('S01E02.1080p'));
+  });
+
+  test('legacy download-season markup still works through the primary selector', async () => {
+    const legacyHtml = `
+      <html><body>
+      <div class="download-season">
+        <button data-bs-toggle="collapse">فصل اول</button>
+        <div class="series-downloaditems">
+          <div class="d-flex"><a class="btn-block btn-default" href="https://cdn.example.top/Series/Show/S01/Show.S01E01.720p.WEB-DL.mkv">قسمت 01</a></div>
+          <div class="d-flex"><a class="btn-block btn-default" href="https://cdn.example.top/Series/Show/S01/Show.S01E02.720p.WEB-DL.mkv">قسمت 02</a></div>
+        </div>
+      </div>
+      </body></html>`;
+    const $ = cheerio.load(legacyHtml);
+    const streams = await addon.extractSeriesStreams($, 1, 2);
+    assert.strictEqual(streams.length, 1);
+    assert.ok(streams[0].url.includes('S01E02'));
+  });
+
+  test('isAnubisChallengePage detects the PoW challenge shell and rejects real pages', () => {
+    const challengeHtml = `<html><head><title>Film2Media</title></head><body>
+      <h1>در حال بررسی مرورگر شما</h1>
+      <p>Checking your browser. This is a measure against bots... Proof of Work.</p>
+      <a href="/.within.website/x/cmd/anubis/api/honeypot/x/init">Don't click me</a>
+      </body></html>`;
+    assert.strictEqual(addon.isAnubisChallengePage(challengeHtml), true);
+    assert.strictEqual(addon.isAnubisChallengePage(gildedAgeHtml), false);
+    assert.strictEqual(addon.isAnubisChallengePage(''), false);
+    assert.strictEqual(addon.isAnubisChallengePage(null), false);
+  });
+});

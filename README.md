@@ -401,7 +401,7 @@ getStreams(type, imdbId, season, episode)
 - افزونه catalog، meta یا subtitle ارائه نمی‌کند؛ فقط resource نوع `stream` دارد.
 - منبع باید خروجی quick-search را به‌صورت آرایه JSON با فیلدهای `imdb_id` و `url` برگرداند.
 - لینک‌های فیلم از `.download-list`، `.download-box` و `.dl-box` خوانده می‌شوند.
-- لینک‌های سریال از `.download-season` و `.series-downloaditems .d-flex` خوانده می‌شوند.
+- لینک‌های سریال ابتدا از `.download-season` و `.series-downloaditems .d-flex` خوانده می‌شوند؛ اگر این ساختار نباشد، لینک مستقیم فایل‌ها بر اساس `SxxEyy` در نام فایل استخراج می‌شود (بدون وابستگی به کلاس‌های تم).
 - کیفیت ابتدا از برچسب متنی صفحه (`کیفیت : ...`) و در نبود آن با heuristic از URL/متن تشخیص داده می‌شود.
 - در صورت خطا یا پیدا نشدن محتوا، پاسخ افزونه `{ "streams": [] }` است.
 - `addon.js` دیگر سرور ندارد؛ `server.js` نقطه ورود Node و `worker.js` نقطه ورود Edge است.
@@ -433,6 +433,10 @@ PORT=8001 npm start
 - خروجی `/quick-search` ممکن است `imdb_id` مطابق نداشته باشد.
 - ساختار HTML صفحه منبع ممکن است تغییر کرده باشد.
 - لاگ‌های سرور را بررسی کنید؛ مراحل `Quick-search`، `Resolved`، `Fetch` و تعداد streamها چاپ می‌شود.
+
+### در لاگ `anubis challenge detected` می‌بینم
+
+صفحات HTML منبع پشت چالش Proof-of-Work مرورگری **Anubis** هستند (ولی `/quick-search` نیست). fetch ساده به‌جای صفحه، پوسته‌ی چالش می‌گیرد و افزونه آن را parse یا کش نمی‌کند. در این حالت `BASE_URL` باید به fetcher/پروکسی‌ای اشاره کند که چالش را رد می‌کند (مثل `film2med-proxy.vercel.app`)؛ مرورگر Headless داخل Cloudflare Worker قابل اجرا نیست و جای آن در لایه‌ی fetcher است. جزئیات و نمونه‌ی fetcher هدلس مستقل: [docs/gilded-age-headless-anubis.md](docs/gilded-age-headless-anubis.md)
 
 ### در لاگ خطای `TypeError: $ is not a function` می‌بینم
 

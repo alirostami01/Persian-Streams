@@ -652,6 +652,23 @@ async function fetchHtmlContent(url) {
 }
 
 /**
+ * Detect the Anubis proof-of-work challenge shell served to non-browser
+ * clients (e.g. a plain fetch of /series/the-gilded-age/ on f2my.top).
+ * The shell requires JavaScript, cookies and a Web Worker PoW computation;
+ * its HTML contains none of the page content, so it must never be parsed
+ * as a content page or cached as one.
+ */
+function isAnubisChallengePage(html) {
+  if (!html) return false;
+  const body = String(html).toLowerCase();
+  return body.includes('/.within.website/x/cmd/anubis') ||
+    body.includes('checking your browser') ||
+    body.includes('در حال بررسی مرورگر شما') ||
+    body.includes("making sure you're not a bot") ||
+    (body.includes('anubis') && body.includes('proof of work'));
+}
+
+/**
  * Fetch and parse a page with detailed diagnostics
  */
 async function fetchPage(url) {
@@ -685,6 +702,18 @@ async function fetchPage(url) {
 
     if (isCloudflareChallenge) {
       debugLog('FETCH', `cloudflare challenge detected`, { url: sanitizeUrlForLog(url) });
+    }
+
+    // Anubis (Techaro) proof-of-work gate in front of the HTML pages.
+    // A plain HTTP fetch receives the JS challenge shell instead of the
+    // page, so parsing or caching it would silently yield zero streams.
+    // The /quick-search API is NOT gated; only the content pages are.
+    // The fetcher configured as BASE_URL must pass the challenge (e.g. the
+    // film2med-proxy service that renders/caches upstream pages) - a
+    // headless browser cannot run inside the Cloudflare Worker hot path.
+    if (isAnubisChallengePage(bodyStr)) {
+      debugLog('FETCH', `anubis challenge detected - upstream page was not served; BASE_URL must point to a fetcher that passes Anubis`, { url: sanitizeUrlForLog(url) });
+      return null;
     }
 
     if (status && status !== 200) {
@@ -1193,6 +1222,86 @@ async function extractLegacySeriesStreams($, targetSeason, targetEpisode) {
 }
 
 /**
+ * Theme-independent series extraction based on the file links themselves.
+ *
+ * The rendered The Gilded Age page (and current source theme) exposes one
+ * plain anchor per file - `قسمت 01` -> `.../S01/The.Gilded.Age.S01E01.1080p.WEB-DL...mkv?v=<random>`
+ * - grouped under a season heading and a quality/encoder label block, but
+ * without relying on the legacy `.download-season` / `.series-downloaditems`
+ * classes. Online-play anchors (`?playit=...&season=0&episode=0`) carry no
+ * media extension and are excluded.
+ *
+ * A link is accepted only when its filename matches the requested
+ * season/episode (SxxEyy / NxNN / E NN via extractEpisodeMatchFromFilename).
+ * Quality/encoder prefer the nearest labelled ancestor (the quality group
+ * header); the filename format is the fallback.
+ */
+function extractSeriesStreamsByFilename($, targetSeason, targetEpisode) {
+  if (!$ || typeof $ !== 'function') {
+    debugLog('PARSER', `extractSeriesStreamsByFilename called with invalid $`, { type: typeof $ });
+    return [];
+  }
+  const streams = [];
+  const seenUrls = new Set();
+  const mediaExtensions = /\.(mkv|mp4|m3u8|avi|mov|webm)(?:$|[?#])/i;
+
+  $('a[href], a[onclick]').each((_, el) => {
+    const $link = $(el);
+    const href = ($link.attr('href') || '').trim();
+    const onclick = ($link.attr('onclick') || '').trim();
+    const text = $link.text().trim();
+
+    let videoUrl = href;
+    const onclickMatch = onclick.match(/handleDownloadClick\(['"]([^'"]+)['"]/i);
+    if (onclickMatch) videoUrl = onclickMatch[1];
+
+    if (!videoUrl || videoUrl === '#') return;
+    if (!mediaExtensions.test(videoUrl)) return;
+
+    let filename = '';
+    try {
+      filename = decodeUrlPart(new URL(videoUrl, BASE_URL).pathname.split('/').pop() || '');
+    } catch (_) {
+      filename = decodeUrlPart(videoUrl.split('/').pop().split('?')[0]);
+    }
+
+    if (!extractEpisodeMatchFromFilename(filename, targetSeason, targetEpisode)) return;
+
+    if (!videoUrl.startsWith('http')) videoUrl = resolveUrl(videoUrl, BASE_URL);
+    if (!videoUrl || !videoUrl.startsWith('http')) return;
+    if (seenUrls.has(videoUrl)) return;
+    seenUrls.add(videoUrl);
+
+    const nearbyElement = $link.closest('li, .d-flex, .download-item, .download-list, .download-box, .dl-box')[0] || el;
+    const releaseInfo = extractReleaseInfoNearElement($, nearbyElement);
+    const quality = releaseInfo.quality || extractReleaseFormatFromFilename(filename) || detectQuality(videoUrl, `${text} ${filename}`);
+    const encoder = releaseInfo.encoder;
+    const subtitleStatus = releaseInfo.subtitleStatus ||
+      detectPersianSubtitleStatus(filename) ||
+      detectPersianSubtitleStatus(text);
+    const dubbedLabel = isDubbed(`${text} ${filename} ${videoUrl}`) ? ' • دوبله' : '';
+    const streamName = buildStreamName(quality, dubbedLabel, subtitleStatus);
+    const encoderTitle = encoder ? ` • encoder: ${encoder}` : '';
+    const subtitleTitle = formatSubtitleLabel(subtitleStatus);
+    const subtitleTitlePart = subtitleTitle ? ` • ${subtitleTitle}` : '';
+
+    streams.push({
+      name: streamName,
+      title: `S${targetSeason}E${targetEpisode} - ${quality}${encoderTitle}${subtitleTitlePart}`,
+      url: videoUrl
+    });
+    debugLog('PARSER', `Added filename-matched stream: ${streamName}`, {
+      quality,
+      encoder,
+      url: sanitizeUrlForLog(videoUrl)
+    });
+  });
+
+  debugLog('PARSER', `filename-based extraction complete: ${streams.length} stream(s)`);
+  return streams;
+}
+
+/**
  * Extract streams from series page for specific season/episode
  */
 async function extractSeriesStreams($, targetSeason, targetEpisode) {
@@ -1309,7 +1418,12 @@ async function extractSeriesStreams($, targetSeason, targetEpisode) {
   });
 
   if (streams.length === 0) {
-    debugLog('PARSER', `no streams from main selector, trying legacy fallback`);
+    debugLog('PARSER', `no streams from main selector, trying filename-based fallback`);
+    streams.push(...extractSeriesStreamsByFilename($, targetSeason, targetEpisode));
+  }
+
+  if (streams.length === 0) {
+    debugLog('PARSER', `no streams from filename fallback, trying legacy fallback`);
     const legacyStreams = await extractLegacySeriesStreams($, targetSeason, targetEpisode);
     streams.push(...legacyStreams);
   }
@@ -1839,8 +1953,10 @@ module.exports = {
   fetchTitleFromMeta,
   resolveViaQuickSearch,
   fetchPage,
+  isAnubisChallengePage,
   extractMovieStreams,
   extractSeriesStreams,
+  extractSeriesStreamsByFilename,
   toCatalogMeta,
   getLatestCatalog,
   searchCatalog,
