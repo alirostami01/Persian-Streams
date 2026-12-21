@@ -562,16 +562,26 @@ async function fetchHtmlContent(url) {
   // Highly resilient, handles modern HTTP/2, TLS, and huge chunked responses without prematurely aborting
   if (typeof globalThis !== 'undefined' && typeof globalThis.fetch === 'function') {
     try {
-      const resp = await globalThis.fetch(url, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'en-US,en;q=0.9',
-        }
-      });
+      const headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+      };
+      // Send any previously solved Anubis auth cookie up front. Without
+      // this every fresh page first draws a new challenge shell and only
+      // the solver's retry (which does send the jar) gets the real page.
+      try {
+        const storedCookie = anubisCookieHeader(new URL(url).origin);
+        if (storedCookie) headers.Cookie = storedCookie;
+      } catch (_) {}
+
+      const resp = await globalThis.fetch(url, { headers });
       const status = resp.status;
       const finalUrl = resp.url || url;
-      const contentType = resp.headers.get('content-type');
+      const contentType = resp.headers && typeof resp.headers.get === 'function'
+        ? resp.headers.get('content-type')
+        : null;
+      const responseSetCookies = getSetCookieList(resp && resp.headers);
 
       // Attempt clean text() first
       try {
@@ -582,7 +592,16 @@ async function fetchHtmlContent(url) {
           if (isAnubisChallengePage(html)) {
             debugLog('FETCH', 'anubis challenge detected, attempting native PoW solve');
             const solved = await fetchWithAnubisSolver(finalUrl || url, {
-              initialSetCookies: getSetCookieList(resp.headers),
+              // Hand the solver the challenge shell we already fetched so
+              // it does not discard it and re-GET the same URL (which
+              // would mint a different challenge/test-cookie pair and
+              // waste a round-trip). The solver captures these cookies
+              // inside its per-origin lock, keeping the test cookie
+              // paired with this exact challenge id.
+              initialChallengeHtml: html,
+              initialChallengeStatus: status,
+              initialChallengeContentType: contentType,
+              initialSetCookies: responseSetCookies,
             }).catch((err) => {
               debugLog('FETCH', `native anubis solve failed: ${err.message}`);
               return null;
@@ -592,6 +611,14 @@ async function fetchHtmlContent(url) {
               return solved;
             }
             debugLog('FETCH', 'anubis PoW solve did not yield content, returning challenge shell');
+          } else {
+            // Real page: persist any cookies it issued (e.g. a rotated
+            // auth cookie) so later first-requests can reuse them. The
+            // challenge branch above deliberately skips this capture —
+            // the solver captures those cookies under its lock instead.
+            try {
+              captureAnubisCookies(new URL(finalUrl).origin, responseSetCookies);
+            } catch (_) {}
           }
           return { html, status, finalUrl, contentType };
         }
@@ -932,6 +959,23 @@ async function solveAnubisFast(randomData, difficulty, options = {}) {
 }
 
 /**
+ * Return a Cookie header guaranteed to carry the Anubis test cookie for
+ * exactly this challenge id (the server sets it to the challenge id when
+ * issuing the shell, and pass-challenge rejects a mismatched pairing).
+ * Deriving it from the parsed challenge makes the submit correct even
+ * if the jar was overwritten by a concurrent challenge in the meantime.
+ */
+function withAnubisTestCookie(cookieHeader, challengeId) {
+  const cookies = new Map();
+  for (const pair of String(cookieHeader || '').split(';')) {
+    const eq = pair.indexOf('=');
+    if (eq > 0) cookies.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+  }
+  cookies.set('techaro.lol-anubis-cookie-verification', String(challengeId));
+  return [...cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+/**
  * Solve one parsed Anubis challenge and submit it to pass-challenge.
  * Merges the issued cookies into the per-origin jar.
  * @returns {Promise<{location:string|null, cookieHeader:string}|null>}
@@ -976,7 +1020,10 @@ async function solveAnubisChallenge(html, pageUrl, options = {}) {
     Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.9',
   };
-  const cookieHeader = options.cookieHeader ?? anubisCookieHeader(origin);
+  const cookieHeader = withAnubisTestCookie(
+    options.cookieHeader ?? anubisCookieHeader(origin),
+    parsed.id,
+  );
   if (cookieHeader) headers.Cookie = cookieHeader;
 
   const resp = await fetchImpl(passUrl.toString(), { headers, redirect: 'manual' });
@@ -1007,6 +1054,17 @@ async function solveAnubisChallenge(html, pageUrl, options = {}) {
  * retry with the issued auth cookie. Handles mirror redirects between
  * hops. Returns the same shape as fetchHtmlContent results, or the last
  * challenge response when solving is unsupported/failed.
+ *
+ * Options:
+ *  - fetchImpl: fetch override (tests).
+ *  - maxMs: PoW time budget forwarded to the solver.
+ *  - initialSetCookies: Set-Cookie values from a response the caller
+ *    already received; captured into the jar inside the origin lock.
+ *  - initialChallengeHtml / initialChallengeStatus /
+ *    initialChallengeContentType: a challenge shell the caller already
+ *    fetched for requestUrl. When given, the first hop reuses that
+ *    shell instead of re-GETting the URL — re-fetching would discard
+ *    the challenge and mint a new, unpaired test cookie.
  */
 async function fetchWithAnubisSolver(requestUrl, options = {}) {
   let origin;
@@ -1021,51 +1079,76 @@ async function fetchWithAnubisSolver(requestUrl, options = {}) {
     let currentUrl = String(requestUrl);
     captureAnubisCookies(origin, options.initialSetCookies || []);
 
+    let pendingChallenge = null;
+    if (options.initialChallengeHtml && isAnubisChallengePage(options.initialChallengeHtml)) {
+      pendingChallenge = {
+        html: String(options.initialChallengeHtml),
+        status: options.initialChallengeStatus ?? 200,
+        contentType: options.initialChallengeContentType ?? null,
+      };
+    }
+
     for (let hop = 0; hop < 6; hop += 1) {
       let currentOrigin = origin;
       try {
         currentOrigin = new URL(currentUrl).origin;
       } catch (_) {}
 
-      const headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.9',
-      };
-      const cookieHeader = anubisCookieHeader(currentOrigin);
-      if (cookieHeader) headers.Cookie = cookieHeader;
-
-      let resp;
-      try {
-        resp = await fetchImpl(currentUrl, { headers, redirect: 'manual' });
-      } catch (err) {
-        debugLog('FETCH', `anubis-aware fetch failed for ${sanitizeUrlForLog(currentUrl)}: ${err.message}`);
-        return null;
-      }
-
-      captureAnubisCookies(currentOrigin, getSetCookieList(resp && resp.headers));
-      const status = resp && resp.status;
-      const contentType = resp && resp.headers && typeof resp.headers.get === 'function'
-        ? resp.headers.get('content-type')
-        : null;
-
-      if ([301, 302, 303, 307, 308].includes(status)) {
-        const location = resp.headers && typeof resp.headers.get === 'function' ? resp.headers.get('location') : null;
-        if (!location) return { html: '', status, finalUrl: currentUrl, contentType };
-        try {
-          currentUrl = new URL(location, currentUrl).toString();
-        } catch (_) {
-          return { html: '', status, finalUrl: currentUrl, contentType };
-        }
-        continue;
-      }
-
       let html = '';
-      try {
-        html = resp && typeof resp.text === 'function' ? await resp.text() : '';
-      } catch (err) {
-        debugLog('FETCH', `reading anubis-aware response failed: ${err.message}`);
-        return null;
+      let status;
+      let contentType = null;
+
+      if (pendingChallenge) {
+        // Reuse the shell the caller already fetched: no extra GET, and
+        // the test cookie captured above stays paired with its
+        // challenge id (capture + solve both happen under this lock).
+        html = pendingChallenge.html;
+        status = pendingChallenge.status;
+        contentType = pendingChallenge.contentType;
+        pendingChallenge = null;
+        debugLog('FETCH', 'reusing challenge shell already fetched by caller (no extra GET)', {
+          url: sanitizeUrlForLog(currentUrl),
+        });
+      } else {
+        const headers = {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9',
+        };
+        const cookieHeader = anubisCookieHeader(currentOrigin);
+        if (cookieHeader) headers.Cookie = cookieHeader;
+
+        let resp;
+        try {
+          resp = await fetchImpl(currentUrl, { headers, redirect: 'manual' });
+        } catch (err) {
+          debugLog('FETCH', `anubis-aware fetch failed for ${sanitizeUrlForLog(currentUrl)}: ${err.message}`);
+          return null;
+        }
+
+        captureAnubisCookies(currentOrigin, getSetCookieList(resp && resp.headers));
+        status = resp && resp.status;
+        contentType = resp && resp.headers && typeof resp.headers.get === 'function'
+          ? resp.headers.get('content-type')
+          : null;
+
+        if ([301, 302, 303, 307, 308].includes(status)) {
+          const location = resp.headers && typeof resp.headers.get === 'function' ? resp.headers.get('location') : null;
+          if (!location) return { html: '', status, finalUrl: currentUrl, contentType };
+          try {
+            currentUrl = new URL(location, currentUrl).toString();
+          } catch (_) {
+            return { html: '', status, finalUrl: currentUrl, contentType };
+          }
+          continue;
+        }
+
+        try {
+          html = resp && typeof resp.text === 'function' ? await resp.text() : '';
+        } catch (err) {
+          debugLog('FETCH', `reading anubis-aware response failed: ${err.message}`);
+          return null;
+        }
       }
 
       if (!isAnubisChallengePage(html)) {
@@ -2376,6 +2459,7 @@ module.exports = {
   fetchTitleFromMeta,
   resolveViaQuickSearch,
   fetchPage,
+  fetchHtmlContent,
   isAnubisChallengePage,
   parseAnubisChallenge,
   solveAnubisFast,
