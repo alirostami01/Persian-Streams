@@ -457,7 +457,7 @@ PORT=8001 npm start
 
 ### در لاگ `anubis challenge detected` می‌بینم
 
-صفحات HTML منبع پشت چالش Proof-of-Work مرورگری **Anubis** هستند (ولی `/quick-search` نیست). افزونه چالش `fast` را داخل Worker/Node حل می‌کند (SHA-256 → `pass-challenge` → کوکی auth) و صفحه‌ی واقعی را واکشی می‌کند؛ نیازی به VPS نیست. اگر در لاگ پیام `PoW solve unsupported/failed` دیدید (مثلاً تغییر الگوریتم به `slow`)، یا `fetcher.js` را روی لوکال/VPS اجرا و `BASE_URL` را به آن بدهید، یا از پروکسی آماده‌ای مثل `film2med-proxy.vercel.app` استفاده کنید. مرورگر Headless داخل Cloudflare Worker قابل اجرا نیست، ولی solver داخلی نیازی به مرورگر ندارد. جزئیات بررسی: [docs/gilded-age-headless-anubis.md](docs/gilded-age-headless-anubis.md)
+صفحات HTML منبع پشت چالش Proof-of-Work مرورگری **Anubis** هستند (ولی `/quick-search` نیست). افزونه چالش `fast` را داخل Worker/Node حل می‌کند (SHA-256 → `pass-challenge` → کوکی auth) و صفحه‌ی واقعی را واکشی می‌کند؛ نیازی به VPS نیست. پیش‌فرض `BASE_URL` در ریپو (wrangler.jsonc و fallback افزونه) مستقیماً `https://www.f2my.top` است — همان را در داشبورد Cloudflare و فایل `.env` لوکال هم چک کنید که روی پروکسی قدیمی (`film2med-proxy.vercel.app` که از egress دیتاسنتری 403 می‌داد) تنظیم نشده باشد، وگرنه `quick-search` خالی برمی‌گردد و همه‌ی استریم‌ها `[]` می‌شوند. اگر در لاگ پیام `PoW solve unsupported/failed` دیدید (مثلاً تغییر الگوریتم به `slow`)، `fetcher.js` را روی لوکال/VPS اجرا و `BASE_URL` را به آن بدهید. مرورگر Headless داخل Cloudflare Worker قابل اجرا نیست، ولی solver داخلی نیازی به مرورگر ندارد. جزئیات بررسی: [docs/gilded-age-headless-anubis.md](docs/gilded-age-headless-anubis.md)
 
 ### در لاگ خطای `TypeError: $ is not a function` می‌بینم
 

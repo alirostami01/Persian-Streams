@@ -20,8 +20,14 @@ if (!BASE_URL && typeof globalThis !== 'undefined' && globalThis.BASE_URL) {
   BASE_URL = globalThis.BASE_URL;
 }
 if (!BASE_URL) {
-  // Fallback to the production default used in wrangler.jsonc
-  BASE_URL = 'https://film2med-proxy.vercel.app';
+  // Fallback to the production default used in wrangler.jsonc.
+  // Direct source (no intermediary proxy): /quick-search is not gated by
+  // Anubis, and content pages are fetched through the Worker-native
+  // proof-of-work solver (fetchWithAnubisSolver below). The former
+  // film2med-proxy default returned 403 to datacenter egress
+  // (Cloudflare Workers included), which made resolveViaQuickSearch
+  // fail and returned {"streams":[]} for every movie and series.
+  BASE_URL = 'https://www.f2my.top';
   console.warn(`[CONFIG] BASE_URL not set, falling back to ${BASE_URL}`);
 }
 
