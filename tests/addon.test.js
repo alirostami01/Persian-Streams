@@ -403,6 +403,8 @@ describe('Worker-Native Anubis PoW Solver', () => {
     </body></html>`;
 
   const realHtml = '<html><body><div id="downloads"><a href="https://cdn.example.top/S01/The.Gilded.Age.S01E01.1080p.WEB-DL.mkv?v=1">قسمت 01</a></div></body></html>';
+  // fetchHtmlContent only inspects bodies longer than 500 chars.
+  const longRealHtml = realHtml.replace('</body>', `${'x'.repeat(600)}</body>`);
 
   function sha256Hex(text) {
     return crypto.createHash('sha256').update(text).digest('hex');
@@ -561,5 +563,115 @@ describe('Worker-Native Anubis PoW Solver', () => {
     });
     assert.strictEqual(solved, null);
     assert.strictEqual(fetchCalls, 0);
+  });
+
+  test('fetchWithAnubisSolver reuses an already-fetched challenge shell (no extra GET)', async () => {
+    addon.anubisCookieCache.clear();
+    let passCalls = 0;
+    let passCookie = '';
+    let unauthenticatedPageGets = 0;
+    let pageGetsWithAuth = 0;
+    const fetchImpl = async (url, options = {}) => {
+      const target = String(url);
+      const cookie = (options.headers && options.headers.Cookie) || '';
+      if (target.includes('/api/pass-challenge')) {
+        passCalls += 1;
+        passCookie = cookie;
+        return fakeResponse(302, '', {
+          location: PAGE_URL,
+          'set-cookie': ['techaro.lol-anubis=AUTH_JWT_VALUE; Path=/; HttpOnly; Max-Age=604800'],
+        });
+      }
+      if (cookie.includes('techaro.lol-anubis=AUTH_JWT_VALUE')) {
+        pageGetsWithAuth += 1;
+        return fakeResponse(200, realHtml, { 'content-type': 'text/html; charset=utf-8' });
+      }
+      unauthenticatedPageGets += 1;
+      return fakeResponse(200, challengeHtml, {
+        'content-type': 'text/html; charset=utf-8',
+        'set-cookie': [`techaro.lol-anubis-cookie-verification=${CHALLENGE_ID}; Path=/; HttpOnly`],
+      });
+    };
+
+    const result = await addon.fetchWithAnubisSolver(PAGE_URL, {
+      fetchImpl,
+      initialChallengeHtml: challengeHtml,
+      initialChallengeStatus: 200,
+      initialChallengeContentType: 'text/html; charset=utf-8',
+      initialSetCookies: [`techaro.lol-anubis-cookie-verification=${CHALLENGE_ID}; Path=/; HttpOnly`],
+    });
+
+    assert.ok(result);
+    assert.strictEqual(result.html, realHtml);
+    // The supplied shell is solved as-is: no page GET before
+    // pass-challenge (the old flow re-fetched and discarded it), and
+    // exactly one post-solve GET carrying the fresh auth cookie.
+    assert.strictEqual(unauthenticatedPageGets, 0);
+    assert.strictEqual(passCalls, 1);
+    assert.strictEqual(pageGetsWithAuth, 1);
+    assert.ok(passCookie.includes(`techaro.lol-anubis-cookie-verification=${CHALLENGE_ID}`));
+  });
+
+  test('fetchHtmlContent sends the stored auth cookie on the first request', async () => {
+    addon.anubisCookieCache.clear();
+    addon.anubisCookieCache.set(new URL(PAGE_URL).origin, {
+      cookies: new Map([['techaro.lol-anubis', 'AUTH_JWT_VALUE']]),
+      expiresAt: Date.now() + 60 * 60 * 1000,
+    });
+
+    const originalFetch = globalThis.fetch;
+    const seenCookies = [];
+    globalThis.fetch = async (url, options = {}) => {
+      seenCookies.push((options.headers && options.headers.Cookie) || '');
+      return fakeResponse(200, longRealHtml, { 'content-type': 'text/html; charset=utf-8' });
+    };
+    try {
+      const result = await addon.fetchHtmlContent(PAGE_URL);
+      assert.strictEqual(result.html, longRealHtml);
+      assert.strictEqual(seenCookies.length, 1);
+      assert.ok(seenCookies[0].includes('techaro.lol-anubis=AUTH_JWT_VALUE'));
+    } finally {
+      globalThis.fetch = originalFetch;
+      addon.anubisCookieCache.clear();
+    }
+  });
+
+  test('fetchHtmlContent solves a cold challenge without re-GETting the page', async () => {
+    addon.anubisCookieCache.clear();
+    const originalFetch = globalThis.fetch;
+    let passCalls = 0;
+    let passCookie = '';
+    let unauthenticatedPageGets = 0;
+    globalThis.fetch = async (url, options = {}) => {
+      const target = String(url);
+      const cookie = (options.headers && options.headers.Cookie) || '';
+      if (target.includes('/api/pass-challenge')) {
+        passCalls += 1;
+        passCookie = cookie;
+        return fakeResponse(302, '', {
+          location: PAGE_URL,
+          'set-cookie': ['techaro.lol-anubis=AUTH_JWT_VALUE; Path=/; HttpOnly; Max-Age=604800'],
+        });
+      }
+      if (cookie.includes('techaro.lol-anubis=AUTH_JWT_VALUE')) {
+        return fakeResponse(200, longRealHtml, { 'content-type': 'text/html; charset=utf-8' });
+      }
+      unauthenticatedPageGets += 1;
+      return fakeResponse(200, challengeHtml, {
+        'content-type': 'text/html; charset=utf-8',
+        'set-cookie': [`techaro.lol-anubis-cookie-verification=${CHALLENGE_ID}; Path=/; HttpOnly`],
+      });
+    };
+    try {
+      const result = await addon.fetchHtmlContent(PAGE_URL);
+      assert.strictEqual(result.html, longRealHtml);
+      // Old flow: initial GET + solver re-GET = 2 unauthenticated GETs.
+      assert.strictEqual(unauthenticatedPageGets, 1);
+      assert.strictEqual(passCalls, 1);
+      assert.ok(passCookie.includes(`techaro.lol-anubis-cookie-verification=${CHALLENGE_ID}`));
+    } finally {
+      globalThis.fetch = originalFetch;
+      addon.anubisCookieCache.clear();
+    }
   });
 });
