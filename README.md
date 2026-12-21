@@ -232,6 +232,25 @@ npx wrangler dev
 # Manifest: http://localhost:8787/streams/manifest.json
 ```
 
+#### عبور از چالش Anubis با fetcher مرورگر (`fetcher.js`)
+
+صفحات HTML منبع پشت چالش Proof-of-Work مرورگری **Anubis** هستند؛ fetch ساده فقط پوسته‌ی چالش می‌گیرد. فایل `fetcher.js` یک سرویس کوچک Node است که روی لوکال/VPS اجرا می‌شود: اول fetch ساده می‌زند، و اگر چالش Anubis برگشت همان صفحه را در Chromium هدلس (Playwright) باز می‌کند — مرورگر واقعی چالش را رد می‌کند و کوکی در context می‌ماند — سپس HTML رندرشده را برمی‌گرداند و کش می‌کند. افزونه هیچ تغییری لازم ندارد؛ فقط `BASE_URL` به این fetcher اشاره می‌کند.
+
+```bash
+# یک بار روی هاستِ fetcher (لوکال یا VPS):
+npm i playwright && npx playwright install chromium
+
+# اجرای سرویس (پورت 8111):
+npm run fetcher          # یا: PORT=8111 node fetcher.js
+
+# تست خط فرمان (بدون سرور) — لینک‌های یک قسمت:
+node fetcher.js --url https://www.f2my.top/series/the-gilded-age/ --season 1 --episode 1
+# همه‌ی لینک‌های فایل صفحه:
+node fetcher.js --url https://www.f2my.top/series/the-gilded-age/
+```
+
+متغیرهای fetcher: `PORT` (پیش‌فرض `8111`)، `UPSTREAM_BASE_URL` (پیش‌فرض `https://www.f2my.top`)، `HTML_CACHE_TTL_MS` (پیش‌فرض ۱۵ دقیقه)، `API_CACHE_TTL_MS` (پیش‌فرض ۱ دقیقه برای `/quick-search`) و `FETCHER_TOKEN` — اگر ست شود همه‌ی مسیرهای پروکسی نیازمند هدر `x-fetcher-token` می‌شوند؛ fetcher را بدون توکن و عمومی روی اینترنت نگذارید. اتصال افزونهٔ Node: ‏`BASE_URL=http://localhost:8111 npm start`؛ برای Worker باید آدرس عمومی HTTPS همین fetcher در `vars.BASE_URL` تنظیم شود.
+
 ### ۵. نصب در Stremio
 
 **Node:**
@@ -436,7 +455,7 @@ PORT=8001 npm start
 
 ### در لاگ `anubis challenge detected` می‌بینم
 
-صفحات HTML منبع پشت چالش Proof-of-Work مرورگری **Anubis** هستند (ولی `/quick-search` نیست). fetch ساده به‌جای صفحه، پوسته‌ی چالش می‌گیرد و افزونه آن را parse یا کش نمی‌کند. در این حالت `BASE_URL` باید به fetcher/پروکسی‌ای اشاره کند که چالش را رد می‌کند (مثل `film2med-proxy.vercel.app`)؛ مرورگر Headless داخل Cloudflare Worker قابل اجرا نیست و جای آن در لایه‌ی fetcher است. جزئیات و نمونه‌ی fetcher هدلس مستقل: [docs/gilded-age-headless-anubis.md](docs/gilded-age-headless-anubis.md)
+صفحات HTML منبع پشت چالش Proof-of-Work مرورگری **Anubis** هستند (ولی `/quick-search` نیست). fetch ساده به‌جای صفحه، پوسته‌ی چالش می‌گیرد و افزونه آن را parse یا کش نمی‌کند. راه‌حل، اجرای `fetcher.js` روی لوکال/VPS است (بخش «عبور از چالش Anubis با fetcher مرورگر»): fetcher با Chromium هدلس چالش را رد می‌کند، HTML را کش می‌کند و افزونه با `BASE_URL` به آن وصل می‌شود؛ یا از پروکسی آماده‌ای مثل `film2med-proxy.vercel.app` استفاده کنید. مرورگر Headless داخل Cloudflare Worker قابل اجرا نیست. جزئیات بررسی: [docs/gilded-age-headless-anubis.md](docs/gilded-age-headless-anubis.md)
 
 ### در لاگ خطای `TypeError: $ is not a function` می‌بینم
 

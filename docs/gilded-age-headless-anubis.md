@@ -73,6 +73,24 @@
 قبلی برای صفحات قدیمی دست‌نخورده می‌ماند. تست‌ها:
 `tests/addon.test.js` ← بخش «Series Extraction From Rendered Page (The Gilded Age)».
 
+## پیاده‌سازی انجام‌شده: `fetcher.js`
+
+کد کامل در فایل [`../fetcher.js`](../fetcher.js) ریشه‌ی ریپو پیاده‌سازی شده است
+(`npm run fetcher`): fetch ساده → تشخیص پوسته‌ی Anubis → fallback به یک
+Chromium هدلسِ Playwright با context ماندگار (کوکی Anubis در همان context
+می‌ماند)، صبر برای حذف UI چالش، بازگشت HTML رندرشده و کش درون‌حافظه‌ای
+(پیش‌فرض ۱۵ دقیقه). به‌عنوان پروکسی سازگار با `BASE_URL` افزونه عمل می‌کند
+(`/quick-search` ساده و کوتاه‌مدت کش می‌شود، صفحات HTML از مسیر مرورگر) و
+حالت خط فرمان هم دارد:
+
+```bash
+npm i playwright && npx playwright install chromium   # یک بار روی هاست fetcher
+node fetcher.js --url https://www.f2my.top/series/the-gilded-age/ --season 1 --episode 1
+```
+
+منطق fallback و کش و حفاظت با توکن (`FETCHER_TOKEN`) در `tests/fetcher.test.js`
+تست شده است. هسته‌ی مرورگر آن همان نمونه‌ی زیر است:
+
 ## نمونه‌ی fetcher هدلس مستقل (لوکال/VPS — نه داخل Worker)
 
 ```js
