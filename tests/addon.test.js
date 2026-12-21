@@ -520,6 +520,37 @@ describe('Worker-Native Anubis PoW Solver', () => {
     assert.ok(pageCallsWithAuth.length >= 2);
   });
 
+  test('fetchWithAnubisSolver solves initialChallengeHtml without re-fetching challenge', async () => {
+    addon.anubisCookieCache.clear();
+    let pageCalls = 0;
+    let passCalls = 0;
+    const fetchImpl = async (url, options = {}) => {
+      const target = String(url);
+      const cookie = (options.headers && options.headers.Cookie) || '';
+      if (target.includes('/api/pass-challenge')) {
+        passCalls += 1;
+        assert.ok(cookie.includes(`techaro.lol-anubis-cookie-verification=${CHALLENGE_ID}`));
+        return fakeResponse(302, '', {
+          location: PAGE_URL,
+          'set-cookie': ['techaro.lol-anubis=AUTH_JWT_VALUE; Path=/; HttpOnly; Max-Age=604800'],
+        });
+      }
+      pageCalls += 1;
+      assert.ok(cookie.includes('techaro.lol-anubis=AUTH_JWT_VALUE'), 'must only fetch the page once after solving');
+      return fakeResponse(200, realHtml, { 'content-type': 'text/html; charset=utf-8' });
+    };
+
+    const result = await addon.fetchWithAnubisSolver(PAGE_URL, {
+      fetchImpl,
+      initialSetCookies: [`techaro.lol-anubis-cookie-verification=${CHALLENGE_ID}; Path=/; HttpOnly`],
+      initialChallengeHtml: challengeHtml,
+    });
+    assert.ok(result);
+    assert.strictEqual(result.html, realHtml);
+    assert.strictEqual(passCalls, 1);
+    assert.strictEqual(pageCalls, 1);
+  });
+
   test('unsupported (slow) algorithm is refused without calling pass-challenge', async () => {
     addon.anubisCookieCache.clear();
     let fetchCalls = 0;
