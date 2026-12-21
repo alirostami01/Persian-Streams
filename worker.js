@@ -491,7 +491,7 @@ async function handleMeta(metaRequest, origin) {
 
 export default {
   async fetch(request, env, ctx) {
-    // Inject BASE_URL from Worker env into addon module (e.g. film2med-proxy.vercel.app)
+    // Inject BASE_URL from Worker env into addon module (e.g. https://www.f2my.top)
     try {
       const envBase = env && (env.BASE_URL || env.base_url);
       if (envBase) {
