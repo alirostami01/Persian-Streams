@@ -674,4 +674,46 @@ describe('Worker-Native Anubis PoW Solver', () => {
       addon.anubisCookieCache.clear();
     }
   });
+
+  test('fetchHtmlContent uses upstream referer origin for Anubis redir and stays on proxy', async () => {
+    addon.anubisCookieCache.clear();
+    const proxyUrl = 'https://film2med-proxy.vercel.app/series/the-gilded-age/';
+    const upstreamOrigin = 'https://www.film2med.top';
+    const upstreamUrl = `${upstreamOrigin}/series/the-gilded-age/`;
+    const originalFetch = globalThis.fetch;
+    let passRedir = null;
+    const requestedUrls = [];
+
+    globalThis.fetch = async (url, options = {}) => {
+      const target = String(url);
+      requestedUrls.push(target);
+      const cookie = (options.headers && options.headers.Cookie) || '';
+      if (target.includes('/api/pass-challenge')) {
+        passRedir = new URL(target).searchParams.get('redir');
+        return fakeResponse(302, '', {
+          location: upstreamUrl,
+          'set-cookie': ['f2m-anubis-auth=AUTH_JWT; Path=/; HttpOnly; Max-Age=7200'],
+        });
+      }
+      if (cookie.includes('f2m-anubis-auth=AUTH_JWT')) {
+        return fakeResponse(200, longRealHtml, { 'content-type': 'text/html; charset=utf-8' });
+      }
+      return fakeResponse(403, challengeHtml, {
+        'content-type': 'text/html; charset=utf-8',
+        referer: upstreamOrigin,
+        'set-cookie': [`f2m-anubis-cookie-verification=${CHALLENGE_ID}; Path=/; HttpOnly`],
+      });
+    };
+
+    try {
+      const result = await addon.fetchHtmlContent(proxyUrl);
+      assert.strictEqual(result.html, longRealHtml);
+      assert.strictEqual(result.finalUrl, proxyUrl);
+      assert.strictEqual(passRedir, upstreamUrl);
+      assert.ok(requestedUrls.every(u => u.startsWith('https://film2med-proxy.vercel.app/')));
+    } finally {
+      globalThis.fetch = originalFetch;
+      addon.anubisCookieCache.clear();
+    }
+  });
 });

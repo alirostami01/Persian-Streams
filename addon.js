@@ -582,6 +582,9 @@ async function fetchHtmlContent(url) {
         ? resp.headers.get('content-type')
         : null;
       const responseSetCookies = getSetCookieList(resp && resp.headers);
+      const responseReferer = resp && resp.headers && typeof resp.headers.get === 'function'
+        ? resp.headers.get('referer')
+        : null;
 
       // Attempt clean text() first
       try {
@@ -602,6 +605,7 @@ async function fetchHtmlContent(url) {
               initialChallengeStatus: status,
               initialChallengeContentType: contentType,
               initialSetCookies: responseSetCookies,
+              initialUpstreamOrigin: extractOriginFromUrl(responseReferer),
             }).catch((err) => {
               debugLog('FETCH', `native anubis solve failed: ${err.message}`);
               return null;
@@ -975,6 +979,17 @@ function withAnubisTestCookie(cookieHeader, challengeId) {
   return [...cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
 }
 
+function extractOriginFromUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.origin;
+    }
+  } catch (_) {}
+  return null;
+}
+
 /**
  * Solve one parsed Anubis challenge and submit it to pass-challenge.
  * Merges the issued cookies into the per-origin jar.
@@ -995,12 +1010,21 @@ async function solveAnubisChallenge(html, pageUrl, options = {}) {
     return null;
   }
 
-  let origin;
+  let parsedPageUrl;
   try {
-    origin = new URL(pageUrl).origin;
+    parsedPageUrl = new URL(pageUrl);
   } catch (_) {
     return null;
   }
+  const origin = parsedPageUrl.origin;
+
+  // Reverse proxies (e.g. film2med-proxy.vercel.app) forward requests to an
+  // upstream origin and expose it via the `referer` header. Anubis validates
+  // that `redir` matches that upstream origin and returns 400 otherwise.
+  const redirOrigin = extractOriginFromUrl(options.redirOrigin);
+  const redirUrl = redirOrigin && redirOrigin !== origin
+    ? new URL(`${parsedPageUrl.pathname}${parsedPageUrl.search}${parsedPageUrl.hash}`, redirOrigin).toString()
+    : String(pageUrl);
 
   const solution = await solveAnubisFast(parsed.randomData, parsed.difficulty, {
     maxMs: options.maxMs,
@@ -1011,7 +1035,7 @@ async function solveAnubisChallenge(html, pageUrl, options = {}) {
   passUrl.searchParams.set('id', parsed.id);
   passUrl.searchParams.set('response', solution.hash);
   passUrl.searchParams.set('nonce', String(solution.nonce));
-  passUrl.searchParams.set('redir', String(pageUrl));
+  passUrl.searchParams.set('redir', redirUrl);
   passUrl.searchParams.set('elapsedTime', String(solution.elapsedMs));
 
   const fetchImpl = options.fetchImpl || globalThis.fetch;
@@ -1039,11 +1063,17 @@ async function solveAnubisChallenge(html, pageUrl, options = {}) {
   let resolvedLocation = pageUrl;
   if (location) {
     try {
-      resolvedLocation = new URL(location, pageUrl).toString();
+      const locUrl = new URL(location, redirUrl);
+      // If we solved through a reverse proxy, keep the follow-up request on
+      // the proxy origin rather than jumping straight to the upstream origin.
+      resolvedLocation = redirOrigin && redirOrigin !== origin && locUrl.origin === redirOrigin
+        ? new URL(`${locUrl.pathname}${locUrl.search}${locUrl.hash}`, origin).toString()
+        : locUrl.toString();
     } catch (_) {}
   }
   debugLog('FETCH', `anubis challenge solved (difficulty=${parsed.difficulty}, nonce=${solution.nonce})`, {
     origin,
+    ...(redirOrigin && redirOrigin !== origin ? { redirOrigin } : {}),
   });
   return { location: resolvedLocation, cookieHeader: anubisCookieHeader(origin) };
 }
@@ -1080,6 +1110,7 @@ async function fetchWithAnubisSolver(requestUrl, options = {}) {
     captureAnubisCookies(origin, options.initialSetCookies || []);
 
     let pendingChallenge = null;
+    let currentUpstreamOrigin = extractOriginFromUrl(options.initialUpstreamOrigin);
     if (options.initialChallengeHtml && isAnubisChallengePage(options.initialChallengeHtml)) {
       pendingChallenge = {
         html: String(options.initialChallengeHtml),
@@ -1127,6 +1158,11 @@ async function fetchWithAnubisSolver(requestUrl, options = {}) {
         }
 
         captureAnubisCookies(currentOrigin, getSetCookieList(resp && resp.headers));
+        const respReferer = resp && resp.headers && typeof resp.headers.get === 'function'
+          ? resp.headers.get('referer')
+          : null;
+        const detectedUpstream = extractOriginFromUrl(respReferer);
+        if (detectedUpstream) currentUpstreamOrigin = detectedUpstream;
         status = resp && resp.status;
         contentType = resp && resp.headers && typeof resp.headers.get === 'function'
           ? resp.headers.get('content-type')
@@ -1159,6 +1195,7 @@ async function fetchWithAnubisSolver(requestUrl, options = {}) {
         fetchImpl,
         cookieHeader: anubisCookieHeader(currentOrigin),
         maxMs: options.maxMs,
+        redirOrigin: currentUpstreamOrigin,
       }).catch((err) => {
         debugLog('FETCH', `anubis solve failed: ${err.message}`);
         return null;
