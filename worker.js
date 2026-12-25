@@ -4,7 +4,69 @@ import addonModule from './addon.js';
 // CommonJS module into the Worker, so use a normal static import instead of
 // createRequire(import.meta.url), which has no usable file URL in Workers.
 
-const { manifest, get, getStreams, getStreamsWithCache, getMeta, setBaseUrl, getBaseUrl, setPublicUrl } = addonModule;
+const {
+  manifest,
+  get,
+  getStreams,
+  getStreamsWithCache,
+  getMeta,
+  setBaseUrl,
+  getBaseUrl,
+  setPublicUrl,
+  resolveEpisodeFromSeriesEntry,
+  getHomepageCatalogs,
+  setHomepageCatalogsCache,
+  contentUrlCache,
+  seriesEpisodesCache,
+} = addonModule;
+
+const INTERNAL_CACHE_ORIGIN = 'https://cache.internal';
+const CONTENT_URL_EDGE_TTL_SECONDS = 86400; // 24 hours
+const HOME_CATALOGS_EDGE_TTL_SECONDS = 1800; // 30 minutes
+const HOME_CATALOGS_STALE_SECONDS = 3600; // 1 hour
+
+function makeHomeCatalogsCacheKey() {
+  return new Request(`${INTERNAL_CACHE_ORIGIN}/home-catalogs.json`, { method: 'GET' });
+}
+
+function getDefaultEdgeCache() {
+  return typeof caches !== 'undefined' && caches && caches.default ? caches.default : null;
+}
+
+function scheduleCachePut(cache, key, response, ctx) {
+  if (!cache || !key || !response) return;
+  try {
+    const putPromise = cache.put(key, response);
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(putPromise.catch(() => {}));
+    } else if (putPromise && typeof putPromise.catch === 'function') {
+      putPromise.catch(() => {});
+    }
+  } catch (_) {}
+}
+
+function makeEdgeCacheKey(requestUrl, type, imdbId, season, episode) {
+  try {
+    const parsed = new URL(requestUrl);
+    const keyPath = type === 'series'
+      ? `/streams/stream/series/${encodeURIComponent(`${imdbId}:${season}:${episode}`)}.json`
+      : `/streams/stream/movie/${encodeURIComponent(imdbId)}.json`;
+    return new Request(`${parsed.origin}${keyPath}`, { method: 'GET' });
+  } catch (_) {
+    const keyPath = type === 'series'
+      ? `/streams/stream/series/${imdbId}:${season}:${episode}.json`
+      : `/streams/stream/movie/${imdbId}.json`;
+    return new Request(`${INTERNAL_CACHE_ORIGIN}${keyPath}`, { method: 'GET' });
+  }
+}
+
+function makeSeriesMapCacheKey(imdbId) {
+  return new Request(`${INTERNAL_CACHE_ORIGIN}/series-map/${encodeURIComponent(imdbId)}.json`, { method: 'GET' });
+}
+
+function makeContentUrlCacheKey(type, imdbId) {
+  return new Request(`${INTERNAL_CACHE_ORIGIN}/content-url/${encodeURIComponent(type)}/${encodeURIComponent(imdbId)}.json`, { method: 'GET' });
+}
 
 function debugLog(scope, message, data) {
   if (data !== undefined) {
@@ -435,7 +497,7 @@ function deduplicateStreams(streams) {
   return unique;
 }
 
-async function handleStream(streamRequest, requestUrl) {
+async function handleStream(streamRequest, requestUrl, ctx = null) {
   const start = Date.now();
   try {
     const args = parseStreamArgs(streamRequest);
@@ -444,34 +506,151 @@ async function handleStream(streamRequest, requestUrl) {
       return json({ streams: [] }, 400);
     }
 
-    debugLog('WORKER', `stream request type=${args[0]} id=${args[1]} season=${args[2]} episode=${args[3]} url=${requestUrl}`);
+    const [type, imdbId, season, episode] = args;
+    debugLog('WORKER', `stream request type=${type} id=${imdbId} season=${season} episode=${episode} url=${requestUrl}`);
 
+    const cache = getDefaultEdgeCache();
+    const epCacheKey = makeEdgeCacheKey(requestUrl, type, imdbId, season, episode);
+
+    // 1. Check Cloudflare Edge Cache for this exact episode/movie response
+    if (cache) {
+      try {
+        const cachedResp = await cache.match(epCacheKey);
+        if (cachedResp) {
+          debugLog('WORKER', `edge cache HIT for ${type}:${imdbId}:${season ?? 0}:${episode ?? 0}`, {
+            duration_ms: Date.now() - start,
+          });
+          return cachedResp;
+        }
+      } catch (_) {}
+    }
+
+    // 2. For series: check single-key series map in Edge Cache (1 match for all episodes)
+    if (cache && type === 'series' && typeof resolveEpisodeFromSeriesEntry === 'function') {
+      try {
+        const seriesMapKey = makeSeriesMapCacheKey(imdbId);
+        const cachedSeriesResp = await cache.match(seriesMapKey);
+        if (cachedSeriesResp) {
+          const seriesEntry = await cachedSeriesResp.json();
+          if (seriesEntry && seriesEntry.episodes) {
+            if (seriesEpisodesCache && (Date.now() - seriesEntry.timestamp < seriesEntry.ttl)) {
+              seriesEpisodesCache.set(`series:${imdbId}`, seriesEntry);
+            }
+            const epResult = resolveEpisodeFromSeriesEntry(seriesEntry, season, episode, Date.now());
+            if (epResult) {
+              const epStreams = deduplicateStreams(epResult.streams || []);
+              const maxAge = epResult.cacheMaxAge || 300;
+              const sMaxAge = epResult.staleRevalidate || 600;
+              const resp = json({ streams: epStreams }, 200, {
+                'cache-control': `public, max-age=${maxAge}, s-maxage=${sMaxAge}`,
+                'x-cache-source': 'edge-series-map',
+              });
+              scheduleCachePut(cache, epCacheKey, resp.clone(), ctx);
+              debugLog('WORKER', `edge series-map HIT for ${imdbId} S${season}E${episode}`, {
+                streams: epStreams.length,
+                duration_ms: Date.now() - start,
+              });
+              return resp;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 3. Warm in-memory contentUrlCache from Edge Cache to skip /quick-search on cold starts
+    if (cache && contentUrlCache) {
+      const cuMemKey = `${type}:${String(imdbId).trim().toLowerCase()}`;
+      if (!contentUrlCache.has(cuMemKey)) {
+        try {
+          const cuCacheKey = makeContentUrlCacheKey(type, imdbId);
+          const cachedCuResp = await cache.match(cuCacheKey);
+          if (cachedCuResp) {
+            const cuData = await cachedCuResp.json();
+            if (cuData && cuData.url) {
+              contentUrlCache.set(cuMemKey, {
+                timestamp: Date.now(),
+                url: cuData.url,
+              });
+              debugLog('WORKER', `edge content-url HIT for ${cuMemKey}`);
+            }
+          }
+        } catch (_) {}
+      }
+    }
+
+    // 4. Resolve via addon multi-level cache + origin fetch
     const streamResult = typeof getStreamsWithCache === 'function'
       ? await getStreamsWithCache(...args)
       : { streams: await getStreams(...args), cacheMaxAge: 21600, staleRevalidate: 86400 };
 
     const streams = deduplicateStreams(streamResult.streams || []);
-    const maxAge = streamResult.cacheMaxAge || 21600;
-    const sMaxAge = streamResult.staleRevalidate || 86400;
+    const isEmpty = !streams || streams.length === 0;
+    const defaultMaxAge = isEmpty ? 300 : 21600;
+    const defaultSMaxAge = isEmpty ? 600 : 86400;
+    const maxAge = Number.isFinite(streamResult.cacheMaxAge) && streamResult.cacheMaxAge > 0
+      ? Math.floor(streamResult.cacheMaxAge)
+      : defaultMaxAge;
+    const sMaxAge = Number.isFinite(streamResult.staleRevalidate) && streamResult.staleRevalidate > 0
+      ? Math.floor(streamResult.staleRevalidate)
+      : defaultSMaxAge;
 
     const duration = Date.now() - start;
-    debugLog('WORKER', `stream handler complete`, { imdb: args[1], streams: streams ? streams.length : 0, duration_ms: duration });
+    debugLog('WORKER', `stream handler complete`, {
+      imdb: imdbId,
+      streams: streams ? streams.length : 0,
+      reason: streamResult.cacheReason || (isEmpty ? 'empty' : 'ok'),
+      maxAge,
+      duration_ms: duration,
+    });
 
-    // Ensure we never lose the reason for empty streams - logs already emitted in getStreams/quick-search/fetch
-    if (!streams || streams.length === 0) {
-      debugLog('WORKER', `returning empty streams`, { imdb: args[1], type: args[0] });
-      return json({ streams: [] }, 200, {
-        'cache-control': 'public, max-age=300, s-maxage=600'
+    // Store resolved contentUrl in Edge Cache for 24h (avoids repeat /quick-search)
+    if (cache && streamResult.contentUrl) {
+      const cuCacheKey = makeContentUrlCacheKey(type, imdbId);
+      const cuResp = new Response(JSON.stringify({ url: streamResult.contentUrl }), {
+        status: 200,
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': `public, max-age=${CONTENT_URL_EDGE_TTL_SECONDS}, s-maxage=${CONTENT_URL_EDGE_TTL_SECONDS}`,
+        },
       });
+      scheduleCachePut(cache, cuCacheKey, cuResp, ctx);
     }
 
-    return json({ streams: streams || [] }, 200, {
-      'cache-control': `public, max-age=${maxAge}, s-maxage=${sMaxAge}`
+    // Store full parsed series map as a SINGLE key in Edge Cache
+    if (cache && type === 'series' && streamResult.seriesMap) {
+      const sm = streamResult.seriesMap;
+      const smTtlSec = Math.max(60, Math.floor((sm.ttl || 21600000) / 1000));
+      const smResp = new Response(JSON.stringify(sm), {
+        status: 200,
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': `public, max-age=${smTtlSec}, s-maxage=${smTtlSec}`,
+        },
+      });
+      scheduleCachePut(cache, makeSeriesMapCacheKey(imdbId), smResp, ctx);
+    }
+
+    if (isEmpty) {
+      debugLog('WORKER', `returning empty streams`, { imdb: imdbId, type, maxAge, reason: streamResult.cacheReason });
+    }
+
+    const response = json({ streams: streams || [] }, 200, {
+      'cache-control': `public, max-age=${maxAge}, s-maxage=${sMaxAge}`,
+      'x-cache-source': streamResult.fromSeriesCache ? 'mem-series-map' : 'origin-or-mem',
     });
+
+    // Store exact episode/movie response in Edge Cache (including smart negative cache TTLs)
+    if (cache) {
+      scheduleCachePut(cache, epCacheKey, response.clone(), ctx);
+    }
+
+    return response;
   } catch (error) {
     console.error('[WORKER] stream handler error:', error.message, { stack: error.stack && error.stack.slice(0, 800) });
     debugLog('WORKER', `returning empty streams due to handler error`, { error: error.message });
-    return json({ streams: [] }, 200);
+    return json({ streams: [] }, 200, {
+      'cache-control': 'public, max-age=90, s-maxage=180',
+    });
   }
 }
 
@@ -491,7 +670,7 @@ async function handleMeta(metaRequest, origin) {
 
 export default {
   async fetch(request, env, ctx) {
-    // Inject BASE_URL from Worker env into addon module (e.g. https://www.f2my.top)
+    // Inject BASE_URL from Worker env into addon module (e.g. https://film2med-proxy.vercel.app)
     try {
       const envBase = env && (env.BASE_URL || env.base_url);
       if (envBase) {
@@ -693,7 +872,7 @@ export default {
 
     const streamRequest = parseStreamRequest(pathname);
     if (streamRequest && request.method === 'GET') {
-      return handleStream(streamRequest, request.url);
+      return handleStream(streamRequest, request.url, ctx);
     }
 
     const catalogRequest = parseCatalogRequest(pathname);
@@ -710,13 +889,77 @@ export default {
           extra[k] = v;
         }
 
+        const isSearch = !!(extra.search && String(extra.search).trim());
+        const cache = getDefaultEdgeCache();
+        const catalogCacheKey = new Request(url.toString(), { method: 'GET' });
+
+        // 1. Check exact /catalog/... edge cache
+        if (cache && !isSearch) {
+          try {
+            const cachedCatalogResp = await cache.match(catalogCacheKey);
+            if (cachedCatalogResp) {
+              return cachedCatalogResp;
+            }
+          } catch (_) {}
+        }
+
+        // 2. Warm single-key homepage catalogs bundle from Edge Cache (1 match for all 9 sections)
+        if (cache && !isSearch && typeof setHomepageCatalogsCache === 'function') {
+          try {
+            const homeKey = makeHomeCatalogsCacheKey();
+            const cachedHome = await cache.match(homeKey);
+            if (cachedHome) {
+              const homeData = await cachedHome.json();
+              if (homeData && homeData.catalogs && Object.keys(homeData.catalogs).length > 0) {
+                setHomepageCatalogsCache(homeData);
+              }
+            }
+          } catch (_) {}
+        }
+
         const resp = await get('catalog', catalogRequest.type, catalogRequest.id, extra);
-        return json(resp || { metas: [] }, 200, {
-          'cache-control': 'public, max-age=300, s-maxage=600',
+        const maxAge = isSearch
+          ? 300
+          : (resp && Number.isFinite(resp.cacheMaxAge) && resp.cacheMaxAge > 0
+            ? Math.floor(resp.cacheMaxAge)
+            : HOME_CATALOGS_EDGE_TTL_SECONDS);
+        const sMaxAge = isSearch
+          ? 600
+          : (resp && Number.isFinite(resp.staleRevalidate) && resp.staleRevalidate > 0
+            ? Math.floor(resp.staleRevalidate)
+            : HOME_CATALOGS_STALE_SECONDS);
+
+        const httpResp = json(resp || { metas: [] }, 200, {
+          'cache-control': `public, max-age=${maxAge}, s-maxage=${sMaxAge}`,
         });
+
+        // 3. Persist both the single-key bundle and this catalog response in Edge Cache
+        if (cache && !isSearch && resp && Array.isArray(resp.metas) && resp.metas.length > 0) {
+          scheduleCachePut(cache, catalogCacheKey, httpResp.clone(), ctx);
+          if (typeof getHomepageCatalogs === 'function') {
+            try {
+              const homeEntry = await getHomepageCatalogs();
+              if (homeEntry && homeEntry.catalogs && Object.keys(homeEntry.catalogs).length > 0) {
+                const homeTtlSec = Math.max(60, Math.floor((homeEntry.ttl || HOME_CATALOGS_EDGE_TTL_SECONDS * 1000) / 1000));
+                const homeResp = new Response(JSON.stringify(homeEntry), {
+                  status: 200,
+                  headers: {
+                    'content-type': 'application/json; charset=utf-8',
+                    'cache-control': `public, max-age=${homeTtlSec}, s-maxage=${HOME_CATALOGS_STALE_SECONDS}`,
+                  },
+                });
+                scheduleCachePut(cache, makeHomeCatalogsCacheKey(), homeResp, ctx);
+              }
+            } catch (_) {}
+          }
+        }
+
+        return httpResp;
       } catch (e) {
         debugLog('WORKER', `catalog error: ${e.message}`);
-        return json({ metas: [] });
+        return json({ metas: [] }, 200, {
+          'cache-control': 'public, max-age=120, s-maxage=120',
+        });
       }
     }
 

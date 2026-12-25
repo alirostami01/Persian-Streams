@@ -9,26 +9,39 @@ describe('Addon Manifest', () => {
     assert.ok(addon.manifest.resources.includes('meta'));
   });
 
-  test('manifest defines movie and series catalogs with specified names', () => {
-    assert.strictEqual(addon.manifest.catalogs.length, 2);
+  test('manifest defines all 10 homepage catalogs matching the main site sections', () => {
+    assert.strictEqual(addon.manifest.catalogs.length, 10);
 
-    const movieCatalog = addon.manifest.catalogs.find(c => c.type === 'movie');
-    assert.ok(movieCatalog);
-    assert.strictEqual(movieCatalog.id, 'persian-streams-movies');
-    assert.strictEqual(movieCatalog.name, 'Persian Streams');
+    const expected = [
+      { id: 'persian-streams-movies-updated', type: 'movie', name: 'فیلم‌های به روز شده' },
+      { id: 'persian-streams-series-updated', type: 'series', name: 'سریال‌های به روز شده' },
+      { id: 'persian-streams-movies-top', type: 'movie', name: 'برترین فیلم‌های 2026' },
+      { id: 'persian-streams-movies-indian', type: 'movie', name: 'فیلم‌های هندی جدید' },
+      { id: 'persian-streams-series-global', type: 'series', name: 'سریال‌های جهانی' },
+      { id: 'persian-streams-series-korean', type: 'series', name: 'سریال‌های کره‌ای' },
+      { id: 'persian-streams-series-turkish', type: 'series', name: 'سریال‌های ترکی' },
+      { id: 'persian-streams-anime', type: 'series', name: 'انیمه' },
+      { id: 'persian-streams-series-chinese', type: 'series', name: 'سریال‌های چینی' },
+      { id: 'persian-streams-movies-dubbed', type: 'movie', name: 'فیلم‌های دوبله فارسی' },
+    ];
 
-    const seriesCatalog = addon.manifest.catalogs.find(c => c.type === 'series');
-    assert.ok(seriesCatalog);
-    assert.strictEqual(seriesCatalog.id, 'persian-streams-series');
-    assert.strictEqual(seriesCatalog.name, 'Persian Streams');
+    for (const exp of expected) {
+      const found = addon.manifest.catalogs.find(c => c.id === exp.id);
+      assert.ok(found, `Missing catalog ${exp.id}`);
+      assert.strictEqual(found.type, exp.type);
+      assert.strictEqual(found.name, exp.name);
+    }
   });
 
-  test('catalogs have search and skip extra options', () => {
+  test('catalogs have skip option and primary updated catalogs have search', () => {
     for (const catalog of addon.manifest.catalogs) {
       const extraNames = catalog.extra.map(e => e.name);
-      assert.ok(extraNames.includes('search'));
       assert.ok(extraNames.includes('skip'));
     }
+    const moviesUpdated = addon.manifest.catalogs.find(c => c.id === 'persian-streams-movies-updated');
+    const seriesUpdated = addon.manifest.catalogs.find(c => c.id === 'persian-streams-series-updated');
+    assert.ok(moviesUpdated.extra.some(e => e.name === 'search'));
+    assert.ok(seriesUpdated.extra.some(e => e.name === 'search'));
   });
 });
 
@@ -105,9 +118,48 @@ describe('Addon Interface & Router', () => {
   });
 
   test('catalog request returns metas array with pagination structure', async () => {
-    const resp = await addon.get('catalog', 'movie', 'persian-streams-movies', { skip: 0 });
+    const resp = await addon.get('catalog', 'movie', 'persian-streams-movies-updated', { skip: 0 });
     assert.ok(resp);
     assert.ok(Array.isArray(resp.metas));
+  });
+
+  test('extractHomepageCatalogs parses sections and enriches items with IMDb IDs and status text', () => {
+    const cheerio = require('cheerio');
+    const html = `<html><body>
+      <section class="list-section splide posts-splide">
+        <div class="row mb-4"><div class="col"><p class="fsz-22 fw-900">فیلم‌های به روز شده</p></div></div>
+        <article class="entry">
+          <a href="https://www.f2my.top/92065/as-good-as-dead-2-2026/" class="stretched-link"><h2 class="entry-title">As Good As Dead 2 2026</h2></a>
+          <p class="text-muted">زیرنویس فارسی اضافه شد</p>
+        </article>
+      </section>
+      <section class="list-section splide posts-splide">
+        <div class="row mb-4"><div class="col"><p class="fsz-22 fw-900">سریال‌های کره‌ای</p></div></div>
+        <article class="entry">
+          <a href="https://www.f2my.top/series/nine-to-six/" class="stretched-link"><h2 class="entry-title">Nine to Six</h2></a>
+          <p class="text-muted">قسمت 10 فصل 1</p>
+        </article>
+      </section>
+    </body></html>`;
+
+    const quickSearchByPath = new Map([
+      ['/92065/as-good-as-dead-2-2026', {
+        _kind: 'post', imdb_id: 'tt40699703', title: 'As Good As Dead 2 2026', type: 'post',
+        url: '/92065/as-good-as-dead-2-2026/', year: 2026, rating: 5.5, is_dubbled: true, is_hardsub: true
+      }],
+      ['/series/nine-to-six', {
+        _kind: 'post', imdb_id: 'tt9999001', title: 'Nine to Six', type: 'series',
+        url: '/series/nine-to-six/', year: 2026, rating: 7.3, is_dubbled: false, is_hardsub: true
+      }]
+    ]);
+
+    const parsed = addon.extractHomepageCatalogs(cheerio.load(html), quickSearchByPath);
+    assert.strictEqual(parsed['persian-streams-movies-updated'].length, 1);
+    assert.strictEqual(parsed['persian-streams-movies-updated'][0].id, 'tt40699703');
+    assert.ok(parsed['persian-streams-movies-updated'][0].description.includes('زیرنویس فارسی اضافه شد'));
+    assert.strictEqual(parsed['persian-streams-series-korean'].length, 1);
+    assert.strictEqual(parsed['persian-streams-series-korean'][0].id, 'tt9999001');
+    assert.ok(parsed['persian-streams-series-korean'][0].description.includes('قسمت 10 فصل 1'));
   });
 
   test('proxyImageUrl rewrites external URLs with URL encoding and prevents double proxying', () => {
@@ -714,6 +766,285 @@ describe('Worker-Native Anubis PoW Solver', () => {
     } finally {
       globalThis.fetch = originalFetch;
       addon.anubisCookieCache.clear();
+    }
+  });
+});
+
+describe('Series-Wide Cache, Smart TTLs & Negative Caching', () => {
+  const cheerio = require('cheerio');
+
+  const multiSeasonHtml = `
+    <html><body>
+    <div id="downloads">
+      <h3>فصل اول به اتمام رسیده</h3>
+      <div class="quality-group">
+        <div>کیفیت :WEB-DL 1080p انکودر : Film2Media</div>
+        <ul>
+          <li><a href="https://cdn.example.top/Series/TestShow/S01/TestShow.S01E01.1080p.WEB-DL.mkv">قسمت 01</a></li>
+          <li><a href="https://cdn.example.top/Series/TestShow/S01/TestShow.S01E02.1080p.WEB-DL.mkv">قسمت 02</a></li>
+        </ul>
+      </div>
+      <h3>فصل دوم</h3>
+      <div class="quality-group">
+        <div>کیفیت :WEB-DL 720p انکودر : PSA</div>
+        <ul>
+          <li><a href="https://cdn.example.top/Series/TestShow/S02/TestShow.S02E01.720p.WEB-DL.mkv">قسمت 01</a></li>
+          <li><a href="https://cdn.example.top/Series/TestShow/S02/TestShow.S02E02.720p.WEB-DL.mkv">قسمت 02</a></li>
+        </ul>
+      </div>
+    </div>
+    </body></html>`;
+
+  test('extractAllSeriesStreams extracts all seasons and episodes in one pass', () => {
+    const $ = cheerio.load(multiSeasonHtml);
+    const episodes = addon.extractAllSeriesStreams($);
+
+    assert.deepStrictEqual(Object.keys(episodes).sort(), ['1:1', '1:2', '2:1', '2:2']);
+    assert.strictEqual(episodes['1:1'].length, 1);
+    assert.ok(episodes['1:1'][0].url.includes('S01E01'));
+    assert.strictEqual(episodes['2:1'].length, 1);
+    assert.ok(episodes['2:1'][0].url.includes('S02E01'));
+    assert.strictEqual(episodes['2:2'].length, 1);
+    assert.ok(episodes['2:2'][0].url.includes('S02E02'));
+  });
+
+  test('computeStreamCachePolicy returns differentiated TTLs for movies, series, empty, and errors', () => {
+    const currentYear = new Date().getFullYear();
+
+    // Fresh/ongoing series or new movie: 6h
+    const freshSeries = addon.computeStreamCachePolicy('series', `${currentYear}-`, 'ok');
+    assert.strictEqual(freshSeries.cacheMaxAge, 21600);
+
+    const newMovie = addon.computeStreamCachePolicy('movie', String(currentYear), 'ok');
+    assert.strictEqual(newMovie.cacheMaxAge, 21600);
+
+    // Older movie: 3 days
+    const oldMovie = addon.computeStreamCachePolicy('movie', '2010', 'ok');
+    assert.strictEqual(oldMovie.cacheMaxAge, 259200);
+
+    // Completed older series: 24h
+    const oldSeries = addon.computeStreamCachePolicy('series', '2010-2015', 'ok');
+    assert.strictEqual(oldSeries.cacheMaxAge, 86400);
+
+    // Empty fresh/trending: 5m
+    const emptyFresh = addon.computeStreamCachePolicy('movie', String(currentYear), 'empty');
+    assert.strictEqual(emptyFresh.cacheMaxAge, 300);
+
+    // Empty old title: 12h
+    const emptyOld = addon.computeStreamCachePolicy('movie', '2010', 'empty');
+    assert.strictEqual(emptyOld.cacheMaxAge, 43200);
+
+    // Transient upstream/Anubis error: 90s
+    const errPolicy = addon.computeStreamCachePolicy('series', `${currentYear}-`, 'error');
+    assert.strictEqual(errPolicy.cacheMaxAge, 90);
+  });
+
+  test('requesting S2E1 populates seriesEpisodesCache and serves S2E2 without re-fetching', async () => {
+    const imdbId = 'tt_series_map_test';
+    const testUrl = 'https://film2media.example/series/test-map-show/';
+
+    addon.cinemetaCache.set(`series:${imdbId}`, {
+      timestamp: Date.now(),
+      meta: { name: 'Test Map Show', year: '2025-' },
+    });
+    addon.contentUrlCache.set(`series:${imdbId}`, {
+      timestamp: Date.now(),
+      url: testUrl,
+    });
+    addon.pageHtmlCache.set(testUrl, {
+      timestamp: Date.now(),
+      html: multiSeasonHtml,
+    });
+
+    try {
+      const s2e1 = await addon.getStreamsWithCache('series', imdbId, 2, 1);
+      assert.ok(s2e1.streams.some(s => s.url && s.url.includes('S02E01')));
+      assert.ok(s2e1.seriesMap && s2e1.seriesMap.episodes['2:2']);
+
+      // Remove pageHtmlCache so S2E2 can ONLY succeed if served from seriesEpisodesCache
+      addon.pageHtmlCache.delete(testUrl);
+
+      const s2e2 = await addon.getStreamsWithCache('series', imdbId, 2, 2);
+      assert.strictEqual(s2e2.fromSeriesCache, true);
+      assert.ok(s2e2.streams.some(s => s.url && s.url.includes('S02E02')));
+
+      // Missing episode returns empty with fresh 5m TTL because series is ongoing (2025-)
+      const s2e9 = await addon.getStreamsWithCache('series', imdbId, 2, 9);
+      assert.strictEqual(s2e9.streams.length, 0);
+      assert.strictEqual(s2e9.cacheMaxAge, 300);
+      assert.strictEqual(s2e9.cacheReason, 'empty');
+    } finally {
+      addon.cinemetaCache.delete(`series:${imdbId}`);
+      addon.contentUrlCache.delete(`series:${imdbId}`);
+      addon.pageHtmlCache.delete(testUrl);
+      addon.seriesEpisodesCache.delete(`series:${imdbId}`);
+      addon.streamCache.delete(`series:${imdbId}:2:1`);
+      addon.streamCache.delete(`series:${imdbId}:2:2`);
+      addon.streamCache.delete(`series:${imdbId}:2:9`);
+    }
+  });
+});
+
+describe('New f2my fdl-* Layout (Series JSON + Movie Rows + Tags & Size)', () => {
+  const cheerio = require('cheerio');
+
+  test('formatFileSizeFromMB and normalizeFileSizeText handle GB/MB and omit missing sizes', () => {
+    assert.strictEqual(addon.formatFileSizeFromMB(985), '985 MB');
+    assert.strictEqual(addon.formatFileSizeFromMB(3131), '3.1 GB');
+    assert.strictEqual(addon.formatFileSizeFromMB(2048), '2 GB');
+    assert.strictEqual(addon.formatFileSizeFromMB(0), null);
+    assert.strictEqual(addon.formatFileSizeFromMB(null), null);
+
+    assert.strictEqual(addon.normalizeFileSizeText('۲٫۳ گیگابایت'), '2.3 GB');
+    assert.strictEqual(addon.normalizeFileSizeText('۶۸۶ مگابایت'), '686 MB');
+    assert.strictEqual(addon.normalizeFileSizeText('۳ گیگابایت'), '3 GB');
+    assert.strictEqual(addon.normalizeFileSizeText(''), null);
+  });
+
+  test('extractSeriesStreamsFromFdlJson parses dub/sub/none tags, file sizes, and skips specials', () => {
+    const fdlSeriesData = {
+      base: {
+        '4': 'https://cdn.example.top/yA3f/',
+      },
+      seasons: [
+        {
+          types: {
+            dub: [
+              { q: '1080p', spec: 'WEB-DL x264', eps: [[1, 1, 0, 1167, 50, 4, 'Series/Show/S01/Show.S01E01.1080p.Farsi.Dubbed.mkv', 1]] },
+            ],
+            sub: [
+              { q: '720p', spec: 'WEB-DL x264', eps: [[1, 1, 0, 0, 50, 4, 'Series/Show/S01/Show.S01E01.720p.Farsi.Sub.mkv', 2]] },
+            ],
+            none: [
+              { q: '720p', spec: 'BluRay x265 10bit', eps: [[1, 1, 0, 253, 45, 4, 'Series/Show/S01/Show.S01E01.720p.BluRay.mkv', 3]] },
+            ],
+          },
+        },
+        {
+          types: {
+            none: [
+              { q: '360p', spec: 'x264', eps: [[0, 0, 'پشت صحنه', 4, 1, 4, 'Series/Show/Trailer.mp4', 4]] },
+            ],
+          },
+        },
+      ],
+    };
+
+    const html = `<html><body>
+      <button class="fdl-season" data-season="0">فصل ۱</button>
+      <button class="fdl-season" data-season="1">قسمت‌های ویژه</button>
+      <script type="application/json">${JSON.stringify(fdlSeriesData)}</script>
+    </body></html>`;
+
+    const $ = cheerio.load(html);
+    const episodes = addon.extractAllSeriesStreams($);
+    assert.deepStrictEqual(Object.keys(episodes), ['1:1']);
+    assert.strictEqual(episodes['1:1'].length, 3);
+
+    const dub = episodes['1:1'][0];
+    assert.ok(dub.name.includes('🎙️ دوبله'));
+    assert.ok(dub.title.includes('💾 1.1 GB'));
+
+    const sub = episodes['1:1'][1];
+    assert.ok(sub.name.includes('📝 زیرنویس'));
+    assert.ok(!sub.title.includes('💾'), 'size should be omitted when 0/missing');
+
+    const none = episodes['1:1'][2];
+    assert.ok(none.name.includes('⚠️ بدون زیرنویس'));
+    assert.ok(none.title.includes('💾 253 MB'));
+    assert.ok(none.title.includes('Persian-Subtitles'));
+  });
+
+  test('extractMovieStreams parses new fdl-row tabs, clean encoders, and file sizes', () => {
+    const html = `<html><body>
+      <div id="fdl-p-dub" class="fdl-list">
+        <div class="fdl-row">
+          <div><div class="fdl-spec">HDTS · x264</div><div class="fdl-sub">صدا: دوبله، انکودر 1080p</div></div>
+          <div class="fdl-size">۲٫۳ گیگابایت</div>
+          <div class="fdl-acts"><a class="fdl-btn fdl-main" href="https://cdn.example.top/Movie.2026.1080p.Farsi.Dubbed.mkv">دانلود</a></div>
+        </div>
+      </div>
+      <div id="fdl-p-sub" class="fdl-list">
+        <div class="fdl-row">
+          <div><div class="fdl-spec">WEB-DL · x265</div><div class="fdl-sub">صدا: انگلیسی 5.1، انکودر PSA، نسخه لو رفته</div></div>
+          <div class="fdl-size">۱٫۴ گیگابایت</div>
+          <div class="fdl-acts"><a class="fdl-btn fdl-main" href="https://cdn.example.top/Movie.2026.1080p.WEB-DL.x265.PSA.Farsi.Sub.mkv">دانلود</a></div>
+        </div>
+      </div>
+      <div id="fdl-p-none" class="fdl-list">
+        <div class="fdl-row">
+          <div><div class="fdl-spec">x264</div><div class="fdl-sub">صدا: انگلیسی 5.1، انکودر PAHE</div></div>
+          <div class="fdl-size">۶۵۰ مگابایت</div>
+          <div class="fdl-acts"><a class="fdl-btn fdl-main" href="https://cdn.example.top/Movie.2019.480p.PAHE.mkv">دانلود</a></div>
+        </div>
+      </div>
+    </body></html>`;
+
+    const $ = cheerio.load(html);
+    const streams = addon.extractMovieStreams($);
+    assert.strictEqual(streams.length, 3);
+
+    assert.ok(streams[0].name.includes('🎙️ دوبله'));
+    assert.ok(streams[0].title.includes('💾 2.3 GB'));
+    assert.ok(!streams[0].title.includes('encoder: 1080p'));
+
+    assert.ok(streams[1].name.includes('📝 زیرنویس'));
+    assert.ok(streams[1].title.includes('encoder: PSA'));
+    assert.ok(streams[1].title.includes('💾 1.4 GB'));
+    assert.ok(!streams[1].title.includes('لو رفته'));
+
+    assert.ok(streams[2].name.includes('⚠️ بدون زیرنویس'));
+    assert.ok(streams[2].title.includes('encoder: PAHE'));
+    assert.ok(streams[2].title.includes('💾 650 MB'));
+    assert.ok(streams[2].title.includes('Persian-Subtitles'));
+  });
+
+  test('extractSiteRatings and formatRatingsLine parse IMDb, satisfaction, Metacritic, and RT percentages', () => {
+    const html = `<html><body>
+      <div class="row">
+        <div><a href="https://www.imdb.com/title/tt1234567"><svg><use xlink:href="#icon-imdb"></use></svg><strong>7.8</strong>/10</a></div>
+        <div><span class="feedback-satisfaction">92%</span></div>
+        <div><svg><use xlink:href="#icon-metacritic"></use></svg> : 66%</div>
+        <div><svg><use xlink:href="#icon-rotten-tomatoes"></use></svg> : --</div>
+      </div>
+    </body></html>`;
+
+    const ratings = addon.extractSiteRatings(cheerio.load(html));
+    assert.deepStrictEqual(ratings, {
+      imdb: '7.8',
+      satisfaction: 92,
+      metacritic: 66,
+      rottenTomatoes: null,
+    });
+
+    const line = addon.formatRatingsLine(ratings);
+    assert.ok(line.includes('IMDb: 7.8/10'));
+    assert.ok(line.includes('🟢 F2M: 92%'));
+    assert.ok(line.includes('Metacritic: 66%'));
+    assert.ok(!line.includes('RT:'));
+
+    // toCatalogMeta appends cached satisfaction/Metacritic/RT ratings
+    addon.setSiteRatingsCache('tt7777777', {
+      imdb: '8.1',
+      satisfaction: 95,
+      metacritic: 74,
+      rottenTomatoes: 88,
+    });
+    try {
+      const meta = addon.toCatalogMeta({
+        _kind: 'post',
+        imdb_id: 'tt7777777',
+        title: 'Rated Indian Movie',
+        type: 'post',
+        url: '/1/rated-indian-movie/',
+        year: 2026,
+        rating: 8.1,
+      }, 'movie');
+      assert.ok(meta.description.includes('🟢 F2M: 95%'));
+      assert.ok(meta.description.includes('Metacritic: 74%'));
+      assert.ok(meta.description.includes('RT: 88%'));
+    } finally {
+      addon.siteRatingsCache.delete('tt7777777');
     }
   });
 });

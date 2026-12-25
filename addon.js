@@ -27,7 +27,7 @@ if (!BASE_URL) {
   // film2med-proxy default returned 403 to datacenter egress
   // (Cloudflare Workers included), which made resolveViaQuickSearch
   // fail and returned {"streams":[]} for every movie and series.
-  BASE_URL = 'https://www.f2my.top';
+  BASE_URL = 'https://film2med-proxy.vercel.app';
   console.warn(`[CONFIG] BASE_URL not set, falling back to ${BASE_URL}`);
 }
 
@@ -117,35 +117,100 @@ function getBaseUrl() {
 // option below), so it is referenced by a URL instead of being embedded.
 const LOGO = '/assets/icons/logo.png';
 
+const INDIA_COUNTRY_ID = 74922;
+
+// Homepage catalog definitions mirroring the main site sections in order
+const HOMEPAGE_CATALOG_DEFS = [
+  {
+    id: 'persian-streams-movies-updated',
+    type: 'movie',
+    name: 'فیلم‌های به روز شده',
+    matchPrefix: 'فیلم‌های به روز شده',
+    searchable: true
+  },
+  {
+    id: 'persian-streams-series-updated',
+    type: 'series',
+    name: 'سریال‌های به روز شده',
+    matchPrefix: 'سریال‌های به روز شده',
+    searchable: true
+  },
+  {
+    id: 'persian-streams-movies-top',
+    type: 'movie',
+    name: 'برترین فیلم‌های 2026',
+    matchPrefix: 'برترین فیلم‌های',
+    searchable: false
+  },
+  {
+    id: 'persian-streams-movies-indian',
+    type: 'movie',
+    name: 'فیلم‌های هندی جدید',
+    matchPrefix: null,
+    countryId: INDIA_COUNTRY_ID,
+    searchable: false
+  },
+  {
+    id: 'persian-streams-series-global',
+    type: 'series',
+    name: 'سریال‌های جهانی',
+    matchPrefix: 'سریال‌های جهانی',
+    searchable: false
+  },
+  {
+    id: 'persian-streams-series-korean',
+    type: 'series',
+    name: 'سریال‌های کره‌ای',
+    matchPrefix: 'سریال‌های کره‌ای',
+    searchable: false
+  },
+  {
+    id: 'persian-streams-series-turkish',
+    type: 'series',
+    name: 'سریال‌های ترکی',
+    matchPrefix: 'سریال‌های ترکی',
+    searchable: false
+  },
+  {
+    id: 'persian-streams-anime',
+    type: 'series',
+    name: 'انیمه',
+    matchPrefix: 'انیمه',
+    searchable: false
+  },
+  {
+    id: 'persian-streams-series-chinese',
+    type: 'series',
+    name: 'سریال‌های چینی',
+    matchPrefix: 'سریال‌های چینی',
+    searchable: false
+  },
+  {
+    id: 'persian-streams-movies-dubbed',
+    type: 'movie',
+    name: 'فیلم‌های دوبله فارسی',
+    matchPrefix: 'فیلم‌های دوبله فارسی',
+    searchable: false
+  }
+];
+
 // Initialize addon builder with manifest
 const manifest = {
   id: 'org.alirostami.streams.persian',
   name: 'Persian Streams',
   description: 'Fast streaming links from Iranian media providers with Persian subtitles and audio.\n\nAuthor: Ali Rostami  \nWebsite: alirostami.com/support \nGitHub: https://github.com/alirostami01/Persian-Streams/',
-  version: '1.10.0',
+  version: '2.1.0',
   resources: ['stream', 'catalog', 'meta'],
   types: ['movie', 'series'],
   idPrefixes: ['tt'],
-  catalogs: [
-    {
-      type: 'movie',
-      id: 'persian-streams-movies',
-      name: 'Persian Streams',
-      extra: [
-        { name: 'search' },
-        { name: 'skip' }
-      ]
-    },
-    {
-      type: 'series',
-      id: 'persian-streams-series',
-      name: 'Persian Streams',
-      extra: [
-        { name: 'search' },
-        { name: 'skip' }
-      ]
-    }
-  ],
+  catalogs: HOMEPAGE_CATALOG_DEFS.map(def => ({
+    type: def.type,
+    id: def.id,
+    name: def.name,
+    extra: def.searchable
+      ? [{ name: 'search' }, { name: 'skip' }]
+      : [{ name: 'skip' }]
+  })),
   contactEmail: 'rostami.ali@gmail.com',
   author: 'Ali Rostami rostami.ali@gmail.com',
   logo: LOGO
@@ -266,10 +331,23 @@ const MAX_PAGE_HTML_CACHE_SIZE = 100;
 
 // In-memory cache for final stream results
 const streamCache = new Map();
-const STREAM_CACHE_TTL_FRESH = 6 * 60 * 60 * 1000; // 6 hours for fresh/ongoing series episodes
-const STREAM_CACHE_TTL_DEFAULT = 24 * 60 * 60 * 1000; // 24 hours for older completed series & movies
-const STREAM_CACHE_TTL_EMPTY = 5 * 60 * 1000; // 5 minutes for empty results (negative cache)
+const STREAM_CACHE_TTL_FRESH = 6 * 60 * 60 * 1000; // 6 hours for fresh/ongoing series episodes & new movies
+const STREAM_CACHE_TTL_DEFAULT = 24 * 60 * 60 * 1000; // 24 hours for older completed series
+const STREAM_CACHE_TTL_MOVIE_OLD = 3 * 24 * 60 * 60 * 1000; // 3 days for older movies
+const STREAM_CACHE_TTL_EMPTY_FRESH = 5 * 60 * 1000; // 5 minutes for empty fresh/trending results
+const STREAM_CACHE_TTL_EMPTY_OLD = 12 * 60 * 60 * 1000; // 12 hours for empty older titles
+const STREAM_CACHE_TTL_ERROR = 90 * 1000; // 90 seconds negative cache for transient upstream/Anubis errors
+const STREAM_CACHE_TTL_EMPTY = STREAM_CACHE_TTL_EMPTY_FRESH;
 const MAX_STREAM_CACHE_SIZE = 1500;
+
+// In-memory single-key cache for all parsed episodes of a series
+// Key: `series:${imdbId}` -> { timestamp, ttl, episodes: { "s:e": [...] }, year, staleRevalidate, hasDirectLinks }
+const seriesEpisodesCache = new Map();
+const MAX_SERIES_EPISODES_CACHE_SIZE = 300;
+
+// In-flight request deduplication (single-flight) map
+// Coalesces simultaneous requests for the same series/movie inside an isolate
+const inFlightRequests = new Map();
 
 /**
  * Fetch official high-res poster from IMDb suggestion API (m.media-amazon.com)
@@ -315,6 +393,109 @@ async function fetchImdbPoster(imdbId) {
     }
   } catch (err) {
     verboseLog('IMDB_POSTER', `Failed to fetch IMDb poster for ${imdbId}: ${err.message}`);
+  }
+  return null;
+}
+
+// In-memory cache for site ratings (IMDb, user satisfaction %, Metacritic %, Rotten Tomatoes %)
+const siteRatingsCache = new Map();
+const SITE_RATINGS_CACHE_TTL = 24 * 60 * 60 * 1000; // 24 hours
+const MAX_SITE_RATINGS_CACHE_SIZE = 1000;
+
+function extractRatingPercent(text) {
+  if (!text) return null;
+  const normalized = toEnglishDigits(String(text)).replace(/\s+/g, ' ').trim();
+  const match = normalized.match(/(\d{1,3})\s*%/);
+  if (!match) return null;
+  const num = parseInt(match[1], 10);
+  if (!Number.isInteger(num) || num < 0 || num > 100) return null;
+  return num;
+}
+
+/**
+ * Extract the 4-site ratings bar from a movie or series detail page:
+ * - imdb (e.g. "7.8")
+ * - satisfaction (Film2Media user satisfaction %, e.g. 92)
+ * - metacritic (Metacritic %, e.g. 66)
+ * - rottenTomatoes (Rotten Tomatoes %, e.g. 85)
+ * Values equal to "--" or missing are returned as null.
+ */
+function extractSiteRatings($) {
+  if (!$ || typeof $ !== 'function') return null;
+
+  const ratings = {
+    imdb: null,
+    satisfaction: null,
+    metacritic: null,
+    rottenTomatoes: null
+  };
+
+  // Film2Media user satisfaction percentage
+  const satText = $('.feedback-satisfaction').first().text();
+  ratings.satisfaction = extractRatingPercent(satText);
+
+  // IMDb rating inside the detail page ratings row
+  const imdbUse = $('use[xlink\\:href="#icon-imdb"], use[href="#icon-imdb"]').first();
+  if (imdbUse.length) {
+    const imdbContainer = imdbUse.closest('div, a');
+    const strongText = toEnglishDigits(imdbContainer.find('strong').first().text()).trim();
+    const imdbMatch = strongText.match(/(\d(?:\.\d)?)/);
+    if (imdbMatch) ratings.imdb = imdbMatch[1];
+  }
+
+  // Metacritic percentage (skip "--")
+  const metaUse = $('use[xlink\\:href="#icon-metacritic"], use[href="#icon-metacritic"]').first();
+  if (metaUse.length) {
+    ratings.metacritic = extractRatingPercent(metaUse.closest('div').text());
+  }
+
+  // Rotten Tomatoes percentage (skip "--")
+  const rtUse = $('use[xlink\\:href="#icon-rotten-tomatoes"], use[href="#icon-rotten-tomatoes"]').first();
+  if (rtUse.length) {
+    ratings.rottenTomatoes = extractRatingPercent(rtUse.closest('div').text());
+  }
+
+  if (
+    ratings.imdb === null &&
+    ratings.satisfaction === null &&
+    ratings.metacritic === null &&
+    ratings.rottenTomatoes === null
+  ) {
+    return null;
+  }
+
+  return ratings;
+}
+
+function formatRatingsLine(ratings) {
+  if (!ratings || typeof ratings !== 'object') return '';
+  const parts = [];
+  if (ratings.imdb) parts.push(`⭐ IMDb: ${ratings.imdb}/10`);
+  if (Number.isInteger(ratings.satisfaction)) parts.push(`🟢 F2M: ${ratings.satisfaction}%`);
+  if (Number.isInteger(ratings.metacritic)) parts.push(`Ⓜ️ Metacritic: ${ratings.metacritic}%`);
+  if (Number.isInteger(ratings.rottenTomatoes)) parts.push(`🍅 RT: ${ratings.rottenTomatoes}%`);
+  return parts.join(' | ');
+}
+
+function setSiteRatingsCache(imdbId, ratings) {
+  if (!imdbId || !ratings) return;
+  const key = String(imdbId).trim().toLowerCase();
+  if (siteRatingsCache.size >= MAX_SITE_RATINGS_CACHE_SIZE) {
+    const oldestKey = siteRatingsCache.keys().next().value;
+    siteRatingsCache.delete(oldestKey);
+  }
+  siteRatingsCache.set(key, {
+    timestamp: Date.now(),
+    ratings
+  });
+}
+
+function getCachedSiteRatings(imdbId) {
+  if (!imdbId) return null;
+  const key = String(imdbId).trim().toLowerCase();
+  const cached = siteRatingsCache.get(key);
+  if (cached && (Date.now() - cached.timestamp < SITE_RATINGS_CACHE_TTL)) {
+    return cached.ratings;
   }
   return null;
 }
@@ -374,6 +555,31 @@ async function getMeta(type, id, proxyBaseUrl = '') {
     }
 
     const meta = { ...cinemetaData.meta };
+
+    // Enrich description with cached 4-site ratings (or fetch page once if available)
+    let siteRatings = getCachedSiteRatings(imdbId);
+    if (!siteRatings) {
+      const contentUrlKey = `${type}:${imdbId.toLowerCase()}`;
+      const cachedCu = contentUrlCache.get(contentUrlKey);
+      const pageUrl = cachedCu && (now - cachedCu.timestamp < CONTENT_URL_CACHE_TTL)
+        ? cachedCu.url
+        : null;
+      if (pageUrl) {
+        try {
+          const $page = await fetchPage(pageUrl);
+          if ($page) {
+            siteRatings = extractSiteRatings($page);
+            if (siteRatings) setSiteRatingsCache(imdbId, siteRatings);
+          }
+        } catch (_) {}
+      }
+    }
+    const ratingsLine = formatRatingsLine(siteRatings);
+    if (ratingsLine) {
+      meta.description = meta.description
+        ? `${ratingsLine}\n\n${meta.description}`
+        : ratingsLine;
+    }
 
     // Cache the transformed metadata
     if (metaCache.size >= MAX_META_CACHE_SIZE) {
@@ -1525,9 +1731,87 @@ function detectPersianSubtitleStatus(text) {
 }
 
 function formatSubtitleLabel(status) {
-  if (status === 'persian') return '';
-  if (status === 'none') return '';
+  if (status === 'persian') return '📝 زیرنویس';
+  if (status === 'none') return '⚠️ بدون زیرنویس';
   return null;
+}
+
+const PERSIAN_SUBTITLES_TIP = '💡 جهت زیرنویس فارسی افزونه Persian-Subtitles را نصب کنید';
+
+function formatFileSizeFromMB(sizeMb) {
+  const num = Number(sizeMb);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  if (num >= 1024) {
+    const gb = (num / 1024).toFixed(1).replace(/\.0$/, '');
+    return `${gb} GB`;
+  }
+  return `${Math.round(num)} MB`;
+}
+
+function normalizeFileSizeText(rawText) {
+  if (!rawText) return null;
+  const normalized = toEnglishDigits(String(rawText))
+    .replace(/٫/g, '.')
+    .replace(/٬/g, ',')
+    .replace(/,/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/[\u200c\u200e\u200f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const match = normalized.match(/(\d+(?:\.\d+)?)\s*(گیگابایت|گیگ|gb|مگابایت|مگ|mb|ترابایت|tb)/i);
+  if (!match) return null;
+
+  const value = match[1];
+  const unitRaw = match[2].toLowerCase();
+  let unit = 'MB';
+  if (unitRaw === 'گیگابایت' || unitRaw === 'گیگ' || unitRaw === 'gb') {
+    unit = 'GB';
+  } else if (unitRaw === 'ترابایت' || unitRaw === 'tb') {
+    unit = 'TB';
+  }
+  return `${value} ${unit}`;
+}
+
+function detectFdlTabInfo($, element) {
+  if (!$ || !element) return null;
+  const panel = $(element).closest('#fdl-p-dub, #fdl-p-sub, #fdl-p-none, [id^="fdl-p-"]');
+  if (!panel.length) return null;
+  const panelId = String(panel.attr('id') || '').toLowerCase();
+  if (panelId === 'fdl-p-dub') return { isDub: true, subtitleStatus: null };
+  if (panelId === 'fdl-p-sub') return { isDub: false, subtitleStatus: 'persian' };
+  if (panelId === 'fdl-p-none') return { isDub: false, subtitleStatus: 'none' };
+  return null;
+}
+
+function extractEncoderFromFdlSub(text) {
+  if (!text) return null;
+  const raw = extractLabeledValue(text, ['انکودر', 'Encoder', 'Encode']);
+  if (!raw) return null;
+  // In the new .fdl-sub layout, encoder is separated by Persian comma `،`
+  // from trailing notes like `نسخه لو رفته` or a glued size.
+  const firstSegment = raw.split(/[،,]/)[0].trim();
+  const withoutSize = firstSegment
+    .replace(/[\d۰-۹٠-٩.,٫]+\s*(?:گیگابایت|گیگ|مگابایت|مگ|ترابایت|gb|mb|tb)/gi, '')
+    .trim();
+  // Pure resolution tokens like "1080p"/"720p"/"480p" are not real encoder names
+  if (!withoutSize || /^(?:2160p|1080p|720p|480p|360p|4k)$/i.test(withoutSize)) {
+    return null;
+  }
+  return withoutSize;
+}
+
+function buildStreamMetaLine({ fileSize = null, isDub = false, subtitleStatus = null } = {}) {
+  const parts = [];
+  if (fileSize) parts.push(`💾 ${fileSize}`);
+  if (isDub) parts.push('🎙️ دوبله فارسی');
+  else if (subtitleStatus === 'persian') parts.push('📝 زیرنویس چسبیده');
+  else if (subtitleStatus === 'none') parts.push('⚠️ بدون زیرنویس');
+  const line = parts.join(' • ');
+  if (!isDub && subtitleStatus === 'none') {
+    return line ? `${line}\n${PERSIAN_SUBTITLES_TIP}` : PERSIAN_SUBTITLES_TIP;
+  }
+  return line;
 }
 
 function extractReleaseInfoFromElement($, element) {
@@ -1566,7 +1850,7 @@ function extractReleaseInfoNearElement($, element, maxDepth = 4) {
 }
 
 function buildStreamName(quality, dubbedLabel = '', subtitleStatus = null) {
-  const subtitleLabel = formatSubtitleLabel(subtitleStatus);
+  const subtitleLabel = !dubbedLabel ? formatSubtitleLabel(subtitleStatus) : null;
   const subtitlePart = subtitleLabel ? ` • ${subtitleLabel}` : '';
   return `${quality}${dubbedLabel}${subtitlePart}`.trim();
 }
@@ -1648,21 +1932,36 @@ function extractSeasonNumberFromLegacyLink(text, href) {
   return null;
 }
 
+function extractSeasonEpisodeFromFilename(filename) {
+  const normalizedFilename = toEnglishDigits(decodeUrlPart(filename));
+
+  const seasonEpisodeMatch = normalizedFilename.match(/\bS0*(\d{1,2})\s*E0*(\d{1,3})\b/i);
+  if (seasonEpisodeMatch) {
+    return {
+      season: parseInt(seasonEpisodeMatch[1], 10),
+      episode: parseInt(seasonEpisodeMatch[2], 10)
+    };
+  }
+
+  const xMatch = normalizedFilename.match(/\b0*(\d{1,2})x0*(\d{1,3})\b/i);
+  if (xMatch) {
+    return {
+      season: parseInt(xMatch[1], 10),
+      episode: parseInt(xMatch[2], 10)
+    };
+  }
+
+  return null;
+}
+
 function extractEpisodeMatchFromFilename(filename, targetSeason, targetEpisode) {
   const normalizedFilename = toEnglishDigits(decodeUrlPart(filename));
   const seasonNum = parseInt(targetSeason, 10);
   const episodeNum = parseInt(targetEpisode, 10);
 
-  const seasonEpisodeMatch = normalizedFilename.match(/\bS0*(\d{1,2})\s*E0*(\d{1,3})\b/i);
-  if (seasonEpisodeMatch) {
-    return parseInt(seasonEpisodeMatch[1], 10) === seasonNum &&
-      parseInt(seasonEpisodeMatch[2], 10) === episodeNum;
-  }
-
-  const xMatch = normalizedFilename.match(/\b0*(\d{1,2})x0*(\d{1,3})\b/i);
-  if (xMatch) {
-    return parseInt(xMatch[1], 10) === seasonNum &&
-      parseInt(xMatch[2], 10) === episodeNum;
+  const parsed = extractSeasonEpisodeFromFilename(filename);
+  if (parsed) {
+    return parsed.season === seasonNum && parsed.episode === episodeNum;
   }
 
   const episodeOnlyMatch = normalizedFilename.match(/\bE0*(\d{1,3})\b/i);
@@ -1845,6 +2144,318 @@ function extractSeriesStreamsByFilename($, targetSeason, targetEpisode) {
 }
 
 /**
+ * Extract ALL series episodes across ALL seasons from the new f2my `fdl-*`
+ * embedded JSON blob (<script type="application/json"> containing `base` and `seasons`).
+ *
+ * Schema:
+ *   {
+ *     base: { "4": "https://cdn.example/yA3f/", ... },
+ *     seasons: [
+ *       {
+ *         types: {
+ *           dub:  [{ q: "1080p", spec: "WEB-DL x264", eps: [[epStart, epEnd, label, sizeMB, durMin, serverKey, path, id], ...] }],
+ *           sub:  [...],
+ *           none: [...]
+ *         }
+ *       }
+ *     ]
+ *   }
+ */
+function extractSeriesStreamsFromFdlJson($) {
+  if (!$ || typeof $ !== 'function') return {};
+
+  let payload = null;
+  $('script[type="application/json"]').each((_, el) => {
+    if (payload) return;
+    const raw = ($(el).html() || '').trim();
+    if (!raw || !raw.includes('"seasons"') || !raw.includes('"base"')) return;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.base === 'object' && Array.isArray(parsed.seasons)) {
+        payload = parsed;
+      }
+    } catch (_) {}
+  });
+
+  if (!payload) return {};
+
+  // Map season array index -> real season number using .fdl-season buttons when available
+  const seasonLabelsByIdx = new Map();
+  $('.fdl-season').each((i, el) => {
+    const idxAttr = $(el).attr('data-season');
+    const idx = idxAttr !== undefined ? parseInt(idxAttr, 10) : i;
+    if (Number.isInteger(idx)) {
+      seasonLabelsByIdx.set(idx, $(el).text().trim());
+    }
+  });
+
+  const episodes = {};
+  const seenByEpisode = new Map();
+
+  const addStream = (seasonNum, epNum, stream) => {
+    if (!Number.isInteger(seasonNum) || !Number.isInteger(epNum) || epNum <= 0) return;
+    if (!stream || !stream.url || !stream.url.startsWith('http')) return;
+    const key = `${seasonNum}:${epNum}`;
+    let seen = seenByEpisode.get(key);
+    if (!seen) {
+      seen = new Set();
+      seenByEpisode.set(key, seen);
+    }
+    if (seen.has(stream.url)) return;
+    seen.add(stream.url);
+    if (!episodes[key]) episodes[key] = [];
+    episodes[key].push(stream);
+  };
+
+  payload.seasons.forEach((seasonObj, seasonIdx) => {
+    if (!seasonObj || typeof seasonObj.types !== 'object') return;
+    const label = seasonLabelsByIdx.get(seasonIdx) || '';
+    // Skip "قسمت‌های ویژه" / specials section that has no numeric season number
+    if (label && /ویژه|special/i.test(label)) return;
+    const seasonNum = label
+      ? extractSeasonNumber(label, seasonIdx + 1)
+      : seasonIdx + 1;
+    if (!Number.isInteger(seasonNum) || seasonNum <= 0) return;
+
+    const typeOrder = ['dub', 'sub', 'none', ...Object.keys(seasonObj.types).filter(k => k !== 'dub' && k !== 'sub' && k !== 'none')];
+    for (const typeKey of typeOrder) {
+      const groups = seasonObj.types[typeKey];
+      if (!Array.isArray(groups)) continue;
+
+      const isDub = typeKey === 'dub';
+      const subtitleStatus = typeKey === 'sub' ? 'persian' : (typeKey === 'none' ? 'none' : null);
+
+      for (const group of groups) {
+        if (!group || !Array.isArray(group.eps)) continue;
+        const qLabel = String(group.q || '').trim();
+        const specLabel = String(group.spec || '').trim();
+        const qualityDisplay = [qLabel, specLabel.split(/\s+/).slice(0, 2).join(' ')].filter(Boolean).join(' ').trim() || qLabel || 'Unknown';
+        const fullSpec = [qLabel, specLabel].filter(Boolean).join(' ').trim() || qualityDisplay;
+
+        for (const epTuple of group.eps) {
+          if (!Array.isArray(epTuple) || epTuple.length < 7) continue;
+          const epStart = parseInt(epTuple[0], 10);
+          const epEnd = parseInt(epTuple[1], 10) || epStart;
+          const sizeMb = epTuple[3];
+          const serverKey = String(epTuple[5]);
+          const relPath = String(epTuple[6] || '').trim();
+
+          if (!Number.isInteger(epStart) || epStart <= 0 || !relPath) continue;
+          const baseUrl = payload.base[serverKey];
+          if (!baseUrl) continue;
+
+          let videoUrl = '';
+          try {
+            videoUrl = new URL(relPath, baseUrl).toString();
+          } catch (_) {
+            videoUrl = `${String(baseUrl).replace(/\/$/, '')}/${relPath.replace(/^\//, '')}`;
+          }
+          if (!videoUrl.startsWith('http')) continue;
+
+          const effectiveDub = isDub || isDubbed(`${relPath} ${videoUrl}`);
+          const dubbedLabel = effectiveDub ? ' • 🎙️ دوبله' : '';
+          const streamName = buildStreamName(qualityDisplay, dubbedLabel, subtitleStatus);
+          const fileSize = formatFileSizeFromMB(sizeMb);
+          const metaLine = buildStreamMetaLine({
+            fileSize,
+            isDub: effectiveDub,
+            subtitleStatus: effectiveDub ? null : subtitleStatus
+          });
+
+          const lastEp = Math.min(Math.max(epStart, epEnd), epStart + 20);
+          for (let epNum = epStart; epNum <= lastEp; epNum += 1) {
+            const titleLines = [`S${seasonNum}E${epNum} - ${fullSpec}`];
+            if (metaLine) titleLines.push(metaLine);
+            addStream(seasonNum, epNum, {
+              name: streamName,
+              title: titleLines.join('\n'),
+              url: videoUrl
+            });
+          }
+        }
+      }
+    }
+  });
+
+  if (Object.keys(episodes).length > 0) {
+    debugLog('PARSER', `fdl JSON series extraction complete: ${Object.keys(episodes).length} episode(s)`);
+  }
+  return episodes;
+}
+
+/**
+ * Extract ALL episodes across ALL seasons from a series page in a single DOM pass.
+ * Returns a plain map keyed by `"${season}:${episode}"` -> stream[].
+ *
+ * Used to populate the single-key series cache so requesting S2E1 automatically
+ * caches every other episode of the series with zero extra origin fetches or
+ * HTML re-parses.
+ */
+function extractAllSeriesStreams($) {
+  if (!$ || typeof $ !== 'function') {
+    debugLog('PARSER', `extractAllSeriesStreams called with invalid $`, { type: typeof $ });
+    return {};
+  }
+
+  // Strategy 0: New f2my `fdl-*` embedded JSON data (used on current series pages)
+  const fdlEpisodes = extractSeriesStreamsFromFdlJson($);
+  if (Object.keys(fdlEpisodes).length > 0) {
+    return fdlEpisodes;
+  }
+
+  const episodes = {};
+  const seenByEpisode = new Map();
+
+  const addStream = (seasonNum, epNum, stream) => {
+    if (!Number.isInteger(seasonNum) || !Number.isInteger(epNum)) return;
+    if (!stream || !stream.url || typeof stream.url !== 'string' || !stream.url.startsWith('http')) return;
+    const key = `${seasonNum}:${epNum}`;
+    let seen = seenByEpisode.get(key);
+    if (!seen) {
+      seen = new Set();
+      seenByEpisode.set(key, seen);
+    }
+    if (seen.has(stream.url)) return;
+    seen.add(stream.url);
+    if (!episodes[key]) episodes[key] = [];
+    episodes[key].push(stream);
+  };
+
+  // Strategy 1: Primary .download-season / .series-downloaditems structure
+  $('.download-season').each((seasonIdx, seasonEl) => {
+    const $seasonEl = $(seasonEl);
+    const button = $seasonEl.find('button[data-bs-toggle="collapse"]').first();
+    const buttonText = button.text();
+    const seasonNum = extractSeasonNumber(buttonText, seasonIdx + 1);
+    if (!Number.isInteger(seasonNum)) return;
+
+    $seasonEl.find('.series-downloaditems .d-flex').each((epIdx, epEl) => {
+      const $epEl = $(epEl);
+      const epLink = $epEl.find('a.btn-block.btn-default').first();
+      const epText = epLink.text().trim();
+      const normalizedEpText = toEnglishDigits(epText);
+      let epNum = epIdx + 1;
+
+      const persianEpMatch = normalizedEpText.match(/(?:قسمت)[\s:]*0*(\d+)/i);
+      if (persianEpMatch) {
+        epNum = parseInt(persianEpMatch[1], 10);
+      } else {
+        const englishEpMatch = normalizedEpText.match(/(?:episode|ep)[\s:]*0*(\d+)/i);
+        if (englishEpMatch) {
+          epNum = parseInt(englishEpMatch[1], 10);
+        } else {
+          const href = epLink.attr('href') || '';
+          const filenameMatch = toEnglishDigits(href).match(/(?:[._-]S\d+E|E|episode=)0*(\d+)/i);
+          if (filenameMatch) {
+            epNum = parseInt(filenameMatch[1], 10);
+          }
+        }
+      }
+
+      let videoUrl = null;
+      const onclickBtn = $epEl.find('a[onclick]').first();
+      if (onclickBtn.length > 0) {
+        const onclick = onclickBtn.attr('onclick');
+        if (onclick) {
+          const urlMatch = onclick.match(/handleDownloadClick\(['"]([^'"]+)['"]/);
+          if (urlMatch) videoUrl = urlMatch[1];
+        }
+      }
+      if (!videoUrl) {
+        const href = epLink.attr('href');
+        if (href && (href.includes('.mkv') || href.includes('.mp4') || href.includes('http'))) {
+          videoUrl = href;
+        }
+      }
+      if (!videoUrl) {
+        $epEl.find('a[onclick]').each((_, aEl) => {
+          const onclick = $(aEl).attr('onclick');
+          if (onclick && !videoUrl) {
+            const urlMatch = onclick.match(/handleDownloadClick\(['"]([^'"]+)['"]/);
+            if (urlMatch) videoUrl = urlMatch[1];
+          }
+        });
+      }
+
+      if (!videoUrl) return;
+      if (!videoUrl.startsWith('http')) {
+        videoUrl = resolveUrl(videoUrl, BASE_URL);
+      }
+      const releaseInfo = extractReleaseInfoNearElement($, epEl);
+      const fallbackContext = `${buttonText} ${$epEl.text()} ${videoUrl}`;
+      const quality = releaseInfo.quality || detectQuality(videoUrl, fallbackContext);
+      const encoder = releaseInfo.encoder;
+      const subtitleStatus = releaseInfo.subtitleStatus;
+      const dubbedLabel = isDubbed(`${$epEl.text()} ${videoUrl}`) ? ' • دوبله' : '';
+      const streamName = buildStreamName(quality, dubbedLabel, subtitleStatus);
+      const encoderTitle = encoder ? ` • encoder: ${encoder}` : '';
+      const subtitleTitle = formatSubtitleLabel(subtitleStatus);
+      const subtitleTitlePart = subtitleTitle ? ` • ${subtitleTitle}` : '';
+
+      addStream(seasonNum, epNum, {
+        name: streamName,
+        title: `S${seasonNum}E${epNum} - ${quality}${encoderTitle}${subtitleTitlePart}`,
+        url: videoUrl
+      });
+    });
+  });
+
+  // Strategy 2: Theme-independent filename-based extraction (SxxEyy / NxNN)
+  if (Object.keys(episodes).length === 0) {
+    const mediaExtensions = /\.(mkv|mp4|m3u8|avi|mov|webm)(?:$|[?#])/i;
+
+    $('a[href], a[onclick]').each((_, el) => {
+      const $link = $(el);
+      const href = ($link.attr('href') || '').trim();
+      const onclick = ($link.attr('onclick') || '').trim();
+      const text = $link.text().trim();
+
+      let videoUrl = href;
+      const onclickMatch = onclick.match(/handleDownloadClick\(['"]([^'"]+)['"]/i);
+      if (onclickMatch) videoUrl = onclickMatch[1];
+
+      if (!videoUrl || videoUrl === '#') return;
+      if (!mediaExtensions.test(videoUrl)) return;
+
+      let filename = '';
+      try {
+        filename = decodeUrlPart(new URL(videoUrl, BASE_URL).pathname.split('/').pop() || '');
+      } catch (_) {
+        filename = decodeUrlPart(videoUrl.split('/').pop().split('?')[0]);
+      }
+
+      const se = extractSeasonEpisodeFromFilename(filename);
+      if (!se) return;
+
+      if (!videoUrl.startsWith('http')) videoUrl = resolveUrl(videoUrl, BASE_URL);
+      if (!videoUrl || !videoUrl.startsWith('http')) return;
+
+      const nearbyElement = $link.closest('li, .d-flex, .download-item, .download-list, .download-box, .dl-box')[0] || el;
+      const releaseInfo = extractReleaseInfoNearElement($, nearbyElement);
+      const quality = releaseInfo.quality || extractReleaseFormatFromFilename(filename) || detectQuality(videoUrl, `${text} ${filename}`);
+      const encoder = releaseInfo.encoder;
+      const subtitleStatus = releaseInfo.subtitleStatus ||
+        detectPersianSubtitleStatus(filename) ||
+        detectPersianSubtitleStatus(text);
+      const dubbedLabel = isDubbed(`${text} ${filename} ${videoUrl}`) ? ' • دوبله' : '';
+      const streamName = buildStreamName(quality, dubbedLabel, subtitleStatus);
+      const encoderTitle = encoder ? ` • encoder: ${encoder}` : '';
+      const subtitleTitle = formatSubtitleLabel(subtitleStatus);
+      const subtitleTitlePart = subtitleTitle ? ` • ${subtitleTitle}` : '';
+
+      addStream(se.season, se.episode, {
+        name: streamName,
+        title: `S${se.season}E${se.episode} - ${quality}${encoderTitle}${subtitleTitlePart}`,
+        url: videoUrl
+      });
+    });
+  }
+
+  debugLog('PARSER', `all-series extraction complete: ${Object.keys(episodes).length} episode(s)`);
+  return episodes;
+}
+
+/**
  * Extract streams from series page for specific season/episode
  */
 async function extractSeriesStreams($, targetSeason, targetEpisode) {
@@ -1854,6 +2465,14 @@ async function extractSeriesStreams($, targetSeason, targetEpisode) {
   }
   const streams = [];
   const targetEpNum = parseInt(targetEpisode, 10);
+
+  const fdlEpisodes = extractSeriesStreamsFromFdlJson($);
+  const fdlKey = `${parseInt(targetSeason, 10)}:${targetEpNum}`;
+  if (Object.keys(fdlEpisodes).length > 0) {
+    const matched = fdlEpisodes[fdlKey] || [];
+    debugLog('PARSER', `series fdl JSON extraction for S${targetSeason}E${targetEpisode}: ${matched.length} streams`);
+    return matched;
+  }
 
   const downloadSeasonCount = $('.download-season').length;
   const dflexCount = $('.series-downloaditems .d-flex').length;
@@ -2028,23 +2647,61 @@ function extractMovieStreams($) {
     const filenameWithoutExtension = filename.replace(/\.[^.]+$/, '').trim();
 
     // Metadata is presentation-only. It is never used for deduplication.
-    const nearbyElement = $link.closest('li, .d-flex, .download-item, .download-list, .download-box, .dl-box')[0] || el;
-    const releaseInfo = extractReleaseInfoNearElement($, nearbyElement);
-    const fallbackContext = `${filename} ${text} ${videoUrl}`;
-    const quality = releaseInfo.quality || extractReleaseFormatFromFilename(filename) || detectQuality(videoUrl, fallbackContext);
-    const encoder = releaseInfo.encoder;
-    const subtitleStatus = releaseInfo.subtitleStatus ||
-      detectPersianSubtitleStatus(filename) ||
-      detectPersianSubtitleStatus(text);
-    const dubbedLabel = isDubbed(`${filename} ${text} ${videoUrl}`) ? ' • دوبله' : '';
+    const fdlRow = $link.closest('.fdl-row');
+    const isFdlLayout = fdlRow.length > 0;
+    const fdlTabInfo = isFdlLayout ? detectFdlTabInfo($, $link[0]) : null;
+
+    let quality = null;
+    let encoder = null;
+    let subtitleStatus = null;
+    let fileSize = null;
+    let isItemDub = isDubbed(`${filename} ${text} ${videoUrl}`);
+
+    if (isFdlLayout) {
+      const fdlSpecText = fdlRow.find('.fdl-spec').first().text().replace(/·/g, ' ').replace(/\s+/g, ' ').trim();
+      const fdlSubText = fdlRow.find('.fdl-sub').first().text().replace(/\s+/g, ' ').trim();
+      const fdlSizeText = fdlRow.find('.fdl-size').first().text().replace(/\s+/g, ' ').trim();
+
+      fileSize = normalizeFileSizeText(fdlSizeText);
+      encoder = extractEncoderFromFdlSub(fdlSubText);
+      const qFromFilename = extractReleaseFormatFromFilename(filename) || detectQuality(videoUrl, `${filename} ${fdlSpecText}`);
+      quality = qFromFilename || fdlSpecText || 'Unknown';
+
+      if (fdlTabInfo) {
+        if (fdlTabInfo.isDub) isItemDub = true;
+        subtitleStatus = fdlTabInfo.subtitleStatus;
+      } else {
+        subtitleStatus = detectPersianSubtitleStatus(`${fdlSubText} ${filename} ${text}`);
+      }
+      if (!isItemDub && isDubbed(fdlSubText)) {
+        isItemDub = true;
+      }
+    } else {
+      const nearbyElement = $link.closest('li, .d-flex, .download-item, .download-list, .download-box, .dl-box')[0] || el;
+      const releaseInfo = extractReleaseInfoNearElement($, nearbyElement);
+      const fallbackContext = `${filename} ${text} ${videoUrl}`;
+      quality = releaseInfo.quality || extractReleaseFormatFromFilename(filename) || detectQuality(videoUrl, fallbackContext);
+      encoder = releaseInfo.encoder;
+      subtitleStatus = releaseInfo.subtitleStatus ||
+        detectPersianSubtitleStatus(filename) ||
+        detectPersianSubtitleStatus(text);
+      const nearbyText = $(nearbyElement).text();
+      fileSize = normalizeFileSizeText(extractLabeledValue(nearbyText, ['حجم', 'میانگین حجم', 'Size']));
+    }
+
+    const dubbedLabel = isItemDub ? ' • 🎙️ دوبله' : '';
     const streamName = buildStreamName(quality, dubbedLabel, subtitleStatus);
     const encoderTitle = encoder ? ` • encoder: ${encoder}` : '';
-    const subtitleTitle = formatSubtitleLabel(subtitleStatus);
-    const subtitleTitlePart = subtitleTitle ? ` • ${subtitleTitle}` : '';
+    const metaLine = buildStreamMetaLine({
+      fileSize,
+      isDub: isItemDub,
+      subtitleStatus: isItemDub ? null : subtitleStatus
+    });
+    const titleHeader = `${filenameWithoutExtension || filename}${extension ? `.${extension}` : ''}${encoderTitle}`;
 
     streams.push({
       name: streamName,
-      title: `${filenameWithoutExtension || filename}${extension ? `.${extension}` : ''}${encoderTitle}${subtitleTitlePart}`,
+      title: metaLine ? `${titleHeader}\n${metaLine}` : titleHeader,
       url: videoUrl
     });
 
@@ -2052,6 +2709,9 @@ function extractMovieStreams($) {
       extension,
       quality,
       encoder,
+      fileSize,
+      isDub: isItemDub,
+      subtitleStatus,
       url: sanitizeUrlForLog(videoUrl)
     });
   });
@@ -2088,8 +2748,140 @@ function isFreshContent(type, year, season = null) {
   return false;
 }
 
+function computeStreamCachePolicy(type, year, reason = 'ok') {
+  if (reason === 'error') {
+    return {
+      ttl: STREAM_CACHE_TTL_ERROR,
+      cacheMaxAge: Math.floor(STREAM_CACHE_TTL_ERROR / 1000), // 90s
+      staleRevalidate: 180
+    };
+  }
+
+  if (reason === 'empty') {
+    if (isFreshContent(type, year)) {
+      return {
+        ttl: STREAM_CACHE_TTL_EMPTY_FRESH,
+        cacheMaxAge: Math.floor(STREAM_CACHE_TTL_EMPTY_FRESH / 1000), // 5m
+        staleRevalidate: 600
+      };
+    }
+    return {
+      ttl: STREAM_CACHE_TTL_EMPTY_OLD,
+      cacheMaxAge: Math.floor(STREAM_CACHE_TTL_EMPTY_OLD / 1000), // 12h
+      staleRevalidate: 86400
+    };
+  }
+
+  // reason === 'ok'
+  if (isFreshContent(type, year)) {
+    return {
+      ttl: STREAM_CACHE_TTL_FRESH,
+      cacheMaxAge: Math.floor(STREAM_CACHE_TTL_FRESH / 1000), // 6h
+      staleRevalidate: 86400 * 2
+    };
+  }
+
+  if (type === 'movie') {
+    return {
+      ttl: STREAM_CACHE_TTL_MOVIE_OLD,
+      cacheMaxAge: Math.floor(STREAM_CACHE_TTL_MOVIE_OLD / 1000), // 3d
+      staleRevalidate: 86400 * 7
+    };
+  }
+
+  return {
+    ttl: STREAM_CACHE_TTL_DEFAULT,
+    cacheMaxAge: Math.floor(STREAM_CACHE_TTL_DEFAULT / 1000), // 24h
+    staleRevalidate: 86400 * 2
+  };
+}
+
+function setStreamCacheEntry(key, entry) {
+  if (streamCache.size >= MAX_STREAM_CACHE_SIZE) {
+    const oldestKey = streamCache.keys().next().value;
+    streamCache.delete(oldestKey);
+  }
+  streamCache.set(key, entry);
+}
+
+function setSeriesEpisodesCacheEntry(key, entry) {
+  if (seriesEpisodesCache.size >= MAX_SERIES_EPISODES_CACHE_SIZE) {
+    const oldestKey = seriesEpisodesCache.keys().next().value;
+    seriesEpisodesCache.delete(oldestKey);
+  }
+  seriesEpisodesCache.set(key, entry);
+}
+
+function deduplicateValidStreams(streams) {
+  if (!Array.isArray(streams)) return [];
+  const seenUrls = new Set();
+  return streams.filter(s => {
+    if (!s || !s.url || typeof s.url !== 'string' || !s.url.startsWith('http')) {
+      return false;
+    }
+    if (seenUrls.has(s.url)) {
+      return false;
+    }
+    seenUrls.add(s.url);
+    return true;
+  });
+}
+
+function decorateStreams(validStreams, trailerStream = null) {
+  if (validStreams.length > 0) {
+    const donationStream = {
+      name: '💖 Persian Streams',
+      title: '⚡ جهت نگهداری و بهبود پروژه لطفا دونیت کنید\n🔗 کلیک کنید',
+      externalUrl: 'https://donofa.com/alirostami'
+    };
+    return trailerStream
+      ? [donationStream, trailerStream, ...validStreams]
+      : [donationStream, ...validStreams];
+  }
+  return trailerStream ? [trailerStream] : [];
+}
+
 /**
- * Main stream handler with multi-level caching
+ * Build a response for a specific series episode from a cached series map entry.
+ */
+function resolveEpisodeFromSeriesEntry(seriesEntry, season, episode, now = Date.now()) {
+  if (!seriesEntry || !seriesEntry.episodes) return null;
+  const epKey = `${season}:${episode}`;
+  const epStreams = deduplicateValidStreams(seriesEntry.episodes[epKey] || []);
+  const remainingSeconds = Math.max(1, Math.floor((seriesEntry.ttl - (now - seriesEntry.timestamp)) / 1000));
+
+  if (epStreams.length > 0) {
+    const decorated = decorateStreams(epStreams);
+    return {
+      streams: decorated,
+      cacheMaxAge: remainingSeconds,
+      staleRevalidate: seriesEntry.staleRevalidate || 86400 * 2,
+      fromSeriesCache: true,
+      cacheReason: 'ok'
+    };
+  }
+
+  // If the series page had direct links but this episode is missing, it hasn't been uploaded yet.
+  if (seriesEntry.hasDirectLinks) {
+    const emptyPolicy = computeStreamCachePolicy('series', seriesEntry.year, 'empty');
+    return {
+      streams: [],
+      cacheMaxAge: emptyPolicy.cacheMaxAge,
+      staleRevalidate: emptyPolicy.staleRevalidate,
+      fromSeriesCache: true,
+      cacheReason: 'empty'
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Main stream handler with multi-level caching:
+ * 1. Exact episode/movie streamCache
+ * 2. Single-key seriesEpisodesCache (all seasons & episodes parsed in one pass)
+ * 3. In-flight request coalescing (prevents thundering herd on trending titles)
+ * 4. Differentiated negative caching (5m fresh empty, 12h old empty, 90s transient error)
  */
 async function getStreamsWithCache(type, imdbId, season = null, episode = null) {
   const streamCacheKey = `${type}:${imdbId}:${season ?? 0}:${episode ?? 0}`;
@@ -2102,149 +2894,240 @@ async function getStreamsWithCache(type, imdbId, season = null, episode = null) 
     return {
       streams: cached.streams,
       cacheMaxAge: remainingSeconds,
-      staleRevalidate: 86400 * 2
+      staleRevalidate: cached.staleRevalidate || 86400 * 2,
+      cacheReason: cached.reason || (cached.streams && cached.streams.length > 0 ? 'ok' : 'empty')
     };
   }
 
-  debugLog('STREAM', `Request type=${type} imdb=${imdbId} season=${season} episode=${episode}`);
-  // Temporarily disabled trailer stream
-  const ENABLE_TRAILER_STREAM = false;
-  const trailerStream = (ENABLE_TRAILER_STREAM && imdbId && String(imdbId).startsWith('tt')) ? {
-    name: '🎬 تریلر رسمی',
-    title: 'مشاهده تریلر رسمی در IMDb\n⭐ Official IMDb Trailer',
-    externalUrl: `https://www.imdb.com/title/${imdbId}/videogallery/`
-  } : null;
-
-  // Resolve the metadata title (and year) from Stremio's cinemeta service.
-  const meta = await fetchTitleFromMeta(type, imdbId);
-  const title = meta ? meta.name : null;
-  const year = meta ? meta.year : null;
-  if (title) verboseLog('STREAM', `meta title=${title} year=${year}`);
-
-  let contentUrl = null;
-
-  try {
-    contentUrl = await resolveViaQuickSearch(imdbId, title, year, type);
-  } catch (e) {
-    debugLog('STREAM', `resolveViaQuickSearch threw`, { error: e.message });
+  // Single-key series cache hit (zero origin requests, zero HTML parsing)
+  const seriesKey = type === 'series' ? `series:${imdbId}` : null;
+  if (seriesKey && season !== null && episode !== null) {
+    const seriesEntry = seriesEpisodesCache.get(seriesKey);
+    if (seriesEntry && (now - seriesEntry.timestamp < seriesEntry.ttl)) {
+      const epResult = resolveEpisodeFromSeriesEntry(seriesEntry, season, episode, now);
+      if (epResult) {
+        debugLog('STREAM', `Series map cache hit for ${streamCacheKey} (remaining=${epResult.cacheMaxAge}s)`);
+        const epPolicy = epResult.cacheReason === 'ok'
+          ? { ttl: epResult.cacheMaxAge * 1000, staleRevalidate: epResult.staleRevalidate }
+          : computeStreamCachePolicy('series', seriesEntry.year, epResult.cacheReason);
+        setStreamCacheEntry(streamCacheKey, {
+          timestamp: now,
+          ttl: epPolicy.ttl,
+          staleRevalidate: epPolicy.staleRevalidate,
+          reason: epResult.cacheReason,
+          streams: epResult.streams
+        });
+        return epResult;
+      }
+    }
   }
 
-  if (!contentUrl) {
-    debugLog('STREAM', `Failed to resolve content URL for ${imdbId}`);
-    const emptyResult = trailerStream ? [trailerStream] : [];
-    streamCache.set(streamCacheKey, {
+  // In-flight request deduplication (single-flight)
+  const flightKey = seriesKey || `movie:${imdbId}`;
+  if (inFlightRequests.has(flightKey)) {
+    debugLog('STREAM', `Joining in-flight request for ${flightKey} (requested ${streamCacheKey})`);
+    try {
+      await inFlightRequests.get(flightKey);
+      // Re-check caches populated by the leader request
+      const afterFlightEp = streamCache.get(streamCacheKey);
+      if (afterFlightEp && (Date.now() - afterFlightEp.timestamp < afterFlightEp.ttl)) {
+        const rem = Math.max(1, Math.floor((afterFlightEp.ttl - (Date.now() - afterFlightEp.timestamp)) / 1000));
+        return {
+          streams: afterFlightEp.streams,
+          cacheMaxAge: rem,
+          staleRevalidate: afterFlightEp.staleRevalidate || 86400 * 2,
+          cacheReason: afterFlightEp.reason || (afterFlightEp.streams.length > 0 ? 'ok' : 'empty')
+        };
+      }
+      if (seriesKey && season !== null && episode !== null) {
+        const afterSeries = seriesEpisodesCache.get(seriesKey);
+        if (afterSeries && (Date.now() - afterSeries.timestamp < afterSeries.ttl)) {
+          const epRes = resolveEpisodeFromSeriesEntry(afterSeries, season, episode, Date.now());
+          if (epRes) return epRes;
+        }
+      }
+    } catch (_) {}
+  }
+
+  let releaseFlight;
+  const flightPromise = new Promise(resolve => { releaseFlight = resolve; });
+  inFlightRequests.set(flightKey, flightPromise);
+
+  try {
+    debugLog('STREAM', `Request type=${type} imdb=${imdbId} season=${season} episode=${episode}`);
+    // Temporarily disabled trailer stream
+    const ENABLE_TRAILER_STREAM = false;
+    const trailerStream = (ENABLE_TRAILER_STREAM && imdbId && String(imdbId).startsWith('tt')) ? {
+      name: '🎬 تریلر رسمی',
+      title: 'مشاهده تریلر رسمی در IMDb\n⭐ Official IMDb Trailer',
+      externalUrl: `https://www.imdb.com/title/${imdbId}/videogallery/`
+    } : null;
+
+    // Resolve the metadata title (and year) from Stremio's cinemeta service.
+    const meta = await fetchTitleFromMeta(type, imdbId);
+    const title = meta ? meta.name : null;
+    const year = meta ? meta.year : null;
+    if (title) verboseLog('STREAM', `meta title=${title} year=${year}`);
+
+    let contentUrl = null;
+    try {
+      contentUrl = await resolveViaQuickSearch(imdbId, title, year, type);
+    } catch (e) {
+      debugLog('STREAM', `resolveViaQuickSearch threw`, { error: e.message });
+    }
+
+    if (!contentUrl) {
+      debugLog('STREAM', `Failed to resolve content URL for ${imdbId}`);
+      const emptyResult = trailerStream ? [trailerStream] : [];
+      const policy = computeStreamCachePolicy(type, year, 'empty');
+      setStreamCacheEntry(streamCacheKey, {
+        timestamp: now,
+        ttl: policy.ttl,
+        staleRevalidate: policy.staleRevalidate,
+        reason: 'empty',
+        streams: emptyResult
+      });
+      return {
+        streams: emptyResult,
+        cacheMaxAge: policy.cacheMaxAge,
+        staleRevalidate: policy.staleRevalidate,
+        cacheReason: 'empty'
+      };
+    }
+
+    debugLog('STREAM', `contentUrl resolved: ${sanitizeUrlForLog(contentUrl)}`);
+
+    let $ = null;
+    try {
+      $ = await fetchPage(contentUrl);
+    } catch (e) {
+      debugLog('STREAM', `fetchPage threw`, { error: e.message });
+      const emptyResult = trailerStream ? [trailerStream] : [];
+      const policy = computeStreamCachePolicy(type, year, 'error');
+      setStreamCacheEntry(streamCacheKey, {
+        timestamp: now,
+        ttl: policy.ttl,
+        staleRevalidate: policy.staleRevalidate,
+        reason: 'error',
+        streams: emptyResult
+      });
+      return {
+        streams: emptyResult,
+        cacheMaxAge: policy.cacheMaxAge,
+        staleRevalidate: policy.staleRevalidate,
+        cacheReason: 'error'
+      };
+    }
+
+    if (!$) {
+      debugLog('STREAM', `Failed to fetch content page: ${sanitizeUrlForLog(contentUrl)}`);
+      const emptyResult = trailerStream ? [trailerStream] : [];
+      const policy = computeStreamCachePolicy(type, year, 'error');
+      setStreamCacheEntry(streamCacheKey, {
+        timestamp: now,
+        ttl: policy.ttl,
+        staleRevalidate: policy.staleRevalidate,
+        reason: 'error',
+        streams: emptyResult
+      });
+      return {
+        streams: emptyResult,
+        cacheMaxAge: policy.cacheMaxAge,
+        staleRevalidate: policy.staleRevalidate,
+        cacheReason: 'error'
+      };
+    }
+
+    // Cache the 4-site ratings from this already-fetched page (zero extra requests)
+    try {
+      const pageRatings = extractSiteRatings($);
+      if (pageRatings) setSiteRatingsCache(imdbId, pageRatings);
+    } catch (_) {}
+
+    let streams = [];
+    let seriesMapPayload = null;
+    try {
+      if (type === 'series' && season !== null && episode !== null) {
+        debugLog('STREAM', `Extracting all series episodes for ${imdbId} (requested S${season}E${episode})`);
+        const allEpisodes = extractAllSeriesStreams($);
+        const episodeKeys = Object.keys(allEpisodes);
+        const hasDirectLinks = episodeKeys.length > 0;
+
+        if (hasDirectLinks) {
+          const okPolicy = computeStreamCachePolicy('series', year, 'ok');
+          const seriesEntry = {
+            timestamp: now,
+            ttl: okPolicy.ttl,
+            staleRevalidate: okPolicy.staleRevalidate,
+            year,
+            hasDirectLinks: true,
+            episodes: allEpisodes
+          };
+          setSeriesEpisodesCacheEntry(seriesKey, seriesEntry);
+          seriesMapPayload = seriesEntry;
+          streams = allEpisodes[`${season}:${episode}`] || [];
+        } else {
+          // No direct links on the page: fall back to legacy season directory fetch
+          streams = await extractSeriesStreams($, season, episode);
+        }
+      } else if (type === 'movie') {
+        streams = extractMovieStreams($);
+      } else {
+        debugLog('STREAM', `Unknown type or missing season/episode`, { type, season, episode });
+      }
+    } catch (e) {
+      debugLog('STREAM', `parser threw`, { error: e.message, stack: e.stack && e.stack.slice(0, 800) });
+      const emptyResult = trailerStream ? [trailerStream] : [];
+      const policy = computeStreamCachePolicy(type, year, 'error');
+      setStreamCacheEntry(streamCacheKey, {
+        timestamp: now,
+        ttl: policy.ttl,
+        staleRevalidate: policy.staleRevalidate,
+        reason: 'error',
+        streams: emptyResult
+      });
+      return {
+        streams: emptyResult,
+        cacheMaxAge: policy.cacheMaxAge,
+        staleRevalidate: policy.staleRevalidate,
+        cacheReason: 'error'
+      };
+    }
+
+    debugLog('STREAM', `Found ${streams.length} stream(s) for ${imdbId}`);
+
+    const validStreams = deduplicateValidStreams(streams);
+    if (validStreams.length !== streams.length) {
+      debugLog('STREAM', `filtered duplicate/invalid streams`, {
+        original: streams.length,
+        valid_unique: validStreams.length
+      });
+    }
+
+    const finalStreams = decorateStreams(validStreams, trailerStream);
+    const cacheReason = finalStreams.length === 0 ? 'empty' : 'ok';
+    const policy = computeStreamCachePolicy(type, year, cacheReason);
+
+    setStreamCacheEntry(streamCacheKey, {
       timestamp: now,
-      ttl: STREAM_CACHE_TTL_EMPTY,
-      streams: emptyResult
+      ttl: policy.ttl,
+      staleRevalidate: policy.staleRevalidate,
+      reason: cacheReason,
+      streams: finalStreams
     });
+
     return {
-      streams: emptyResult,
-      cacheMaxAge: 300,
-      staleRevalidate: 600
+      streams: finalStreams,
+      cacheMaxAge: policy.cacheMaxAge,
+      staleRevalidate: policy.staleRevalidate,
+      cacheReason,
+      contentUrl,
+      ...(seriesMapPayload ? { seriesMap: seriesMapPayload } : {})
     };
+  } finally {
+    inFlightRequests.delete(flightKey);
+    if (typeof releaseFlight === 'function') releaseFlight();
   }
-
-  debugLog('STREAM', `contentUrl resolved: ${sanitizeUrlForLog(contentUrl)}`);
-
-  let $ = null;
-  try {
-    $ = await fetchPage(contentUrl);
-  } catch (e) {
-    debugLog('STREAM', `fetchPage threw`, { error: e.message });
-    const emptyResult = trailerStream ? [trailerStream] : [];
-    return { streams: emptyResult, cacheMaxAge: 300, staleRevalidate: 600 };
-  }
-
-  if (!$) {
-    debugLog('STREAM', `Failed to fetch content page: ${sanitizeUrlForLog(contentUrl)}`);
-    const emptyResult = trailerStream ? [trailerStream] : [];
-    return { streams: emptyResult, cacheMaxAge: 300, staleRevalidate: 600 };
-  }
-
-  let streams = [];
-  try {
-    if (type === 'series' && season !== null && episode !== null) {
-      debugLog('STREAM', `Looking for Season ${season}, Episode ${episode}`);
-      streams = await extractSeriesStreams($, season, episode);
-    } else if (type === 'movie') {
-      streams = extractMovieStreams($);
-    } else {
-      debugLog('STREAM', `Unknown type or missing season/episode`, { type, season, episode });
-    }
-  } catch (e) {
-    debugLog('STREAM', `parser threw`, { error: e.message, stack: e.stack && e.stack.slice(0, 800) });
-    const emptyResult = trailerStream ? [trailerStream] : [];
-    return { streams: emptyResult, cacheMaxAge: 300, staleRevalidate: 600 };
-  }
-
-  debugLog('STREAM', `Found ${streams.length} stream(s) for ${imdbId}`);
-
-  // Validate stream objects and remove duplicate URLs. Some source pages
-  // expose the same download link through nested/overlapping containers, so
-  // the parser can encounter one physical file more than once.
-  const seenUrls = new Set();
-  const validStreams = streams.filter(s => {
-    if (!s || !s.url || typeof s.url !== 'string' || !s.url.startsWith('http')) {
-      return false;
-    }
-
-    if (seenUrls.has(s.url)) {
-      return false;
-    }
-
-    seenUrls.add(s.url);
-    return true;
-  });
-
-  const duplicateCount = streams.length - validStreams.length - streams.filter(s => s && s.url && typeof s.url === 'string' && s.url.startsWith('http')).length + streams.filter(s => s && s.url && typeof s.url === 'string' && s.url.startsWith('http')).length;
-  if (validStreams.length !== streams.length) {
-    debugLog('STREAM', `filtered duplicate/invalid streams`, {
-      original: streams.length,
-      valid_unique: validStreams.length
-    });
-  }
-
-  let finalStreams = validStreams;
-  if (validStreams.length > 0) {
-    const donationStream = {
-      name: '💖 Persian Streams',
-      title: '⚡ جهت نگهداری و بهبود پروژه لطفا دونیت کنید\n🔗 کلیک کنید',
-      externalUrl: 'https://donofa.com/alirostami'
-    };
-    finalStreams = trailerStream
-      ? [donationStream, trailerStream, ...validStreams]
-      : [donationStream, ...validStreams];
-  } else if (trailerStream) {
-    finalStreams = [trailerStream];
-  }
-
-  // Determine TTL based on freshness
-  let ttl = STREAM_CACHE_TTL_DEFAULT;
-  let cacheMaxAge = Math.floor(STREAM_CACHE_TTL_DEFAULT / 1000); // 24 hours
-
-  if (finalStreams.length === 0) {
-    ttl = STREAM_CACHE_TTL_EMPTY;
-    cacheMaxAge = 300; // 5 minutes for empty
-  } else if (isFreshContent(type, year, season)) {
-    ttl = STREAM_CACHE_TTL_FRESH; // 6 hours for fresh/ongoing episodes
-    cacheMaxAge = Math.floor(STREAM_CACHE_TTL_FRESH / 1000); // 21600 seconds
-  }
-
-  if (streamCache.size >= MAX_STREAM_CACHE_SIZE) {
-    const oldestKey = streamCache.keys().next().value;
-    streamCache.delete(oldestKey);
-  }
-  streamCache.set(streamCacheKey, {
-    timestamp: now,
-    ttl,
-    streams: finalStreams
-  });
-
-  return {
-    streams: finalStreams,
-    cacheMaxAge,
-    staleRevalidate: 86400 * 2
-  };
 }
 
 /**
@@ -2315,6 +3198,16 @@ function toCatalogMeta(item, expectedType) {
   if (item.year) tags.push(`📅 سال: ${item.year}`);
   if (tags.length > 0) descParts.push(tags.join(' | '));
 
+  // Append cached 4-site satisfaction/ratings if already scraped for this title
+  const cachedRatings = getCachedSiteRatings(imdbId);
+  if (cachedRatings) {
+    const rParts = [];
+    if (Number.isInteger(cachedRatings.satisfaction)) rParts.push(`🟢 F2M: ${cachedRatings.satisfaction}%`);
+    if (Number.isInteger(cachedRatings.metacritic)) rParts.push(`Ⓜ️ Metacritic: ${cachedRatings.metacritic}%`);
+    if (Number.isInteger(cachedRatings.rottenTomatoes)) rParts.push(`🍅 RT: ${cachedRatings.rottenTomatoes}%`);
+    if (rParts.length > 0) descParts.push(rParts.join(' | '));
+  }
+
   return {
     id: String(imdbId).trim(),
     type: itemType,
@@ -2330,12 +3223,202 @@ const LATEST_CATALOG_LIMIT = 1000;
 const CATALOG_SEARCH_LIMIT = 100;
 const CATALOG_PAGE_SIZE = 20;
 const CATALOG_CACHE_TTL = 10 * 60 * 1000;
+const HOMEPAGE_CATALOG_CACHE_TTL = 30 * 60 * 1000; // 30 minutes for all 9 homepage sections
 
 let latestCatalogCache = {
   movie: [],
   series: [],
   timestamp: 0
 };
+
+// Single-key in-memory cache holding all 9 homepage catalog rows together
+let homepageCatalogsCache = {
+  catalogs: {},
+  timestamp: 0,
+  ttl: HOMEPAGE_CATALOG_CACHE_TTL
+};
+
+function normalizeSitePath(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  try {
+    return new URL(rawUrl, BASE_URL).pathname.replace(/\/$/, '').toLowerCase();
+  } catch (_) {
+    return rawUrl.split('#')[0].split('?')[0].replace(/\/$/, '').toLowerCase();
+  }
+}
+
+/**
+ * Parse all homepage catalog sections (<section class="list-section splide posts-splide">)
+ * and enrich each card with IMDb ID and metadata from a /quick-search lookup map.
+ */
+function extractHomepageCatalogs($, quickSearchByPath = new Map()) {
+  if (!$ || typeof $ !== 'function') return {};
+  const result = {};
+
+  $('section.list-section.splide.posts-splide').each((_, sec) => {
+    const headingText = $(sec).find('p.fsz-22.fw-900').first().text().replace(/\s+/g, ' ').trim();
+    if (!headingText) return;
+
+    const def = HOMEPAGE_CATALOG_DEFS.find(d => d.matchPrefix && headingText.startsWith(d.matchPrefix));
+    if (!def) return;
+
+    const metas = [];
+    const seenIds = new Set();
+
+    $(sec).find('article.entry').each((__, art) => {
+      const $art = $(art);
+      const href = $art.find('a.stretched-link').attr('href') || '';
+      const pathKey = normalizeSitePath(href);
+      if (!pathKey) return;
+
+      const matchedItem = quickSearchByPath.get(pathKey);
+      if (!matchedItem) return;
+
+      const meta = toCatalogMeta(matchedItem, def.type);
+      if (!meta || seenIds.has(meta.id)) return;
+      seenIds.add(meta.id);
+
+      const statusText = cleanText($art.find('p.text-muted').first().text());
+      if (statusText) {
+        meta.description = meta.description
+          ? `${statusText}\n\n${meta.description}`
+          : statusText;
+      }
+
+      metas.push(meta);
+    });
+
+    if (metas.length > 0) {
+      result[def.id] = metas;
+    }
+  });
+
+  return result;
+}
+
+async function fetchQuickSearchPathMap() {
+  const byPath = new Map();
+  const response = await client.get(`/quick-search?q=&sort=modified_at%3Adesc&limit=${LATEST_CATALOG_LIMIT}`);
+  let results = response.data;
+  if (!Array.isArray(results)) {
+    results = (results && (results.data || results.results)) || [];
+  }
+  if (!Array.isArray(results)) return byPath;
+
+  for (const item of results) {
+    if (!item || item._kind === 'term' || !item.url) continue;
+    const imdbId = item.imdb_id || item.imdb;
+    if (!imdbId || !String(imdbId).startsWith('tt')) continue;
+    const pathKey = normalizeSitePath(item.url);
+    if (pathKey && !byPath.has(pathKey)) {
+      byPath.set(pathKey, item);
+    }
+  }
+  return byPath;
+}
+
+async function getHomepageCatalogs() {
+  const now = Date.now();
+  const isValid = (now - homepageCatalogsCache.timestamp < homepageCatalogsCache.ttl) &&
+    homepageCatalogsCache.catalogs &&
+    Object.keys(homepageCatalogsCache.catalogs).length > 0;
+
+  if (isValid) {
+    return homepageCatalogsCache;
+  }
+
+  const flightKey = 'home:catalogs';
+  if (inFlightRequests.has(flightKey)) {
+    try {
+      await inFlightRequests.get(flightKey);
+      if (homepageCatalogsCache.catalogs && Object.keys(homepageCatalogsCache.catalogs).length > 0) {
+        return homepageCatalogsCache;
+      }
+    } catch (_) {}
+  }
+
+  let releaseFlight;
+  inFlightRequests.set(flightKey, new Promise(resolve => { releaseFlight = resolve; }));
+
+  try {
+    const homeUrl = `${BASE_URL.replace(/\/$/, '')}/`;
+    const [$, quickSearchByPath] = await Promise.all([
+      fetchPage(homeUrl),
+      fetchQuickSearchPathMap().catch(err => {
+        debugLog('CATALOG', `quick-search lookup map failed: ${err.message}`);
+        return new Map();
+      })
+    ]);
+
+    if ($) {
+      const parsedCatalogs = extractHomepageCatalogs($, quickSearchByPath);
+
+      // Build Indian Movies catalog directly from the already-fetched quick-search map (0 extra requests)
+      const indianDef = HOMEPAGE_CATALOG_DEFS.find(d => d.countryId === INDIA_COUNTRY_ID);
+      if (indianDef && quickSearchByPath.size > 0) {
+        const indianItems = [];
+        for (const item of quickSearchByPath.values()) {
+          if (!item || item._kind === 'term') continue;
+          const isSeries = item.type === 'series' || String(item.url || '').startsWith('/series/');
+          if (isSeries) continue;
+          if (!Array.isArray(item.country_ids) || !item.country_ids.map(Number).includes(INDIA_COUNTRY_ID)) continue;
+          indianItems.push(item);
+        }
+        indianItems.sort((a, b) => (Number(b.modified_at || 0) - Number(a.modified_at || 0)));
+        const indianMetas = [];
+        const seenIndian = new Set();
+        for (const item of indianItems) {
+          const meta = toCatalogMeta(item, 'movie');
+          if (!meta || seenIndian.has(meta.id)) continue;
+          seenIndian.add(meta.id);
+          indianMetas.push(meta);
+        }
+        if (indianMetas.length > 0) {
+          parsedCatalogs[indianDef.id] = indianMetas;
+        }
+      }
+
+      if (Object.keys(parsedCatalogs).length > 0) {
+        homepageCatalogsCache = {
+          catalogs: parsedCatalogs,
+          timestamp: Date.now(),
+          ttl: HOMEPAGE_CATALOG_CACHE_TTL
+        };
+        debugLog('CATALOG', `homepage catalogs refreshed`, {
+          sections: Object.keys(parsedCatalogs).length
+        });
+        return homepageCatalogsCache;
+      }
+    }
+
+    // Return stale cache if available instead of wiping the home screen
+    if (homepageCatalogsCache.catalogs && Object.keys(homepageCatalogsCache.catalogs).length > 0) {
+      debugLog('CATALOG', 'serving stale homepage catalogs after refresh failure');
+      return homepageCatalogsCache;
+    }
+
+    return { catalogs: {}, timestamp: now, ttl: 300000 };
+  } catch (err) {
+    console.error('[CATALOG] Error fetching homepage catalogs:', err.message);
+    if (homepageCatalogsCache.catalogs && Object.keys(homepageCatalogsCache.catalogs).length > 0) {
+      return homepageCatalogsCache;
+    }
+    return { catalogs: {}, timestamp: now, ttl: 300000 };
+  } finally {
+    inFlightRequests.delete(flightKey);
+    if (typeof releaseFlight === 'function') releaseFlight();
+  }
+}
+
+function setHomepageCatalogsCache(entry) {
+  if (entry && entry.catalogs && typeof entry.catalogs === 'object') {
+    homepageCatalogsCache = {
+      catalogs: entry.catalogs,
+      timestamp: entry.timestamp || Date.now(),
+      ttl: entry.ttl || HOMEPAGE_CATALOG_CACHE_TTL
+    };
+  }
+}
 
 async function getLatestCatalog(type) {
   const isCacheValid = (Date.now() - latestCatalogCache.timestamp < CATALOG_CACHE_TTL) &&
@@ -2428,17 +3511,37 @@ builder.defineCatalogHandler(async (args) => {
     const skip = Number((extra && extra.skip) || 0) || 0;
     const search = extra && extra.search ? String(extra.search).trim() : null;
 
-    let metas = [];
     if (search) {
-      metas = await searchCatalog(search, type);
-    } else {
+      const metas = await searchCatalog(search, type);
+      return {
+        metas: metas.slice(skip, skip + CATALOG_PAGE_SIZE),
+        cacheMaxAge: 600,
+        staleRevalidate: 1200
+      };
+    }
+
+    // Try single-key homepage catalogs cache first
+    const homeData = await getHomepageCatalogs();
+    let metas = (homeData && homeData.catalogs && homeData.catalogs[id]) || [];
+
+    // Fallback for the two primary updated catalogs if homepage scraping failed
+    if (metas.length === 0 && (
+      id === 'persian-streams-movies-updated' ||
+      id === 'persian-streams-series-updated' ||
+      id === 'persian-streams-movies' ||
+      id === 'persian-streams-series'
+    )) {
       metas = await getLatestCatalog(type);
     }
 
+    const remainingSeconds = homeData && homeData.ttl
+      ? Math.max(60, Math.floor((homeData.ttl - (Date.now() - homeData.timestamp)) / 1000))
+      : 1800;
+
     return {
       metas: metas.slice(skip, skip + CATALOG_PAGE_SIZE),
-      cacheMaxAge: 600,
-      staleRevalidate: 1200
+      cacheMaxAge: remainingSeconds,
+      staleRevalidate: 3600
     };
   } catch (err) {
     console.error('[CATALOG] Error handling catalog request:', err.message);
@@ -2505,8 +3608,27 @@ module.exports = {
   anubisCookieCache,
   extractMovieStreams,
   extractSeriesStreams,
+  extractAllSeriesStreams,
+  extractSeriesStreamsFromFdlJson,
   extractSeriesStreamsByFilename,
+  extractSeasonEpisodeFromFilename,
+  formatFileSizeFromMB,
+  normalizeFileSizeText,
+  computeStreamCachePolicy,
+  resolveEpisodeFromSeriesEntry,
+  isFreshContent,
   toCatalogMeta,
+  HOMEPAGE_CATALOG_DEFS,
+  HOMEPAGE_CATALOG_CACHE_TTL,
+  INDIA_COUNTRY_ID,
+  extractSiteRatings,
+  formatRatingsLine,
+  siteRatingsCache,
+  setSiteRatingsCache,
+  getCachedSiteRatings,
+  extractHomepageCatalogs,
+  getHomepageCatalogs,
+  setHomepageCatalogsCache,
   getLatestCatalog,
   searchCatalog,
   extractSeasonNumber,
@@ -2514,7 +3636,9 @@ module.exports = {
   decodeHtmlEntities,
   fetchImdbPoster,
   streamCache,
+  seriesEpisodesCache,
   contentUrlCache,
   pageHtmlCache,
-  cinemetaCache
+  cinemetaCache,
+  inFlightRequests
 };
