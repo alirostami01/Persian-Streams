@@ -118,6 +118,9 @@ function getBaseUrl() {
 const LOGO = '/assets/icons/logo.png';
 
 const INDIA_COUNTRY_ID = 74922;
+const TURKEY_COUNTRY_ID = 74925;
+const KOREA_COUNTRY_ID = 74938;
+const ANIME_GENRE_ID = 220320;
 
 // Homepage catalog definitions mirroring the main site sections in order
 const HOMEPAGE_CATALOG_DEFS = [
@@ -179,13 +182,6 @@ const HOMEPAGE_CATALOG_DEFS = [
     searchable: false
   },
   {
-    id: 'persian-streams-series-chinese',
-    type: 'series',
-    name: 'سریال‌های چینی',
-    matchPrefix: 'سریال‌های چینی',
-    searchable: false
-  },
-  {
     id: 'persian-streams-movies-dubbed',
     type: 'movie',
     name: 'فیلم‌های دوبله فارسی',
@@ -213,6 +209,9 @@ const manifest = {
   })),
   contactEmail: 'rostami.ali@gmail.com',
   author: 'Ali Rostami rostami.ali@gmail.com',
+  behaviorHints: {
+    configurable: false
+  },
   logo: LOGO
 };
 
@@ -3317,6 +3316,106 @@ async function fetchQuickSearchPathMap() {
   return byPath;
 }
 
+function hasNumericId(list, targetId) {
+  return Array.isArray(list) && list.map(Number).includes(targetId);
+}
+
+function isSeriesQuickSearchItem(item) {
+  return item.type === 'series' || String(item.url || '').startsWith('/series/');
+}
+
+function isQuickSearchItemDubbed(item) {
+  return item.is_dubbled === true || item.is_dubbled === 'true' || item.is_dubbled === 1 || item.is_dubbled === '1';
+}
+
+function filterAndSortQuickSearchForCatalog(def, items) {
+  const isMovieCatalog = def.type === 'movie';
+  const matched = [];
+
+  for (const item of items) {
+    if (!item || item._kind === 'term') continue;
+    const isSeries = isSeriesQuickSearchItem(item);
+    if (isMovieCatalog && isSeries) continue;
+    if (!isMovieCatalog && !isSeries) continue;
+
+    switch (def.id) {
+      case 'persian-streams-movies-updated':
+      case 'persian-streams-series-updated':
+        matched.push(item);
+        break;
+      case 'persian-streams-movies-top': {
+        const yearMatch = String(def.name || '').match(/\b(20\d{2})\b/);
+        const targetYear = yearMatch ? Number(yearMatch[1]) : new Date().getFullYear();
+        if (Number(item.year) === targetYear) matched.push(item);
+        break;
+      }
+      case 'persian-streams-movies-indian':
+        if (hasNumericId(item.country_ids, INDIA_COUNTRY_ID)) matched.push(item);
+        break;
+      case 'persian-streams-series-global':
+        if (
+          !hasNumericId(item.country_ids, KOREA_COUNTRY_ID) &&
+          !hasNumericId(item.country_ids, TURKEY_COUNTRY_ID) &&
+          !hasNumericId(item.genres_ids, ANIME_GENRE_ID)
+        ) {
+          matched.push(item);
+        }
+        break;
+      case 'persian-streams-series-korean':
+        if (hasNumericId(item.country_ids, KOREA_COUNTRY_ID)) matched.push(item);
+        break;
+      case 'persian-streams-series-turkish':
+        if (hasNumericId(item.country_ids, TURKEY_COUNTRY_ID)) matched.push(item);
+        break;
+      case 'persian-streams-anime':
+        if (hasNumericId(item.genres_ids, ANIME_GENRE_ID)) matched.push(item);
+        break;
+      case 'persian-streams-movies-dubbed':
+        if (isQuickSearchItemDubbed(item)) matched.push(item);
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (def.id === 'persian-streams-movies-top') {
+    matched.sort((a, b) => {
+      const ratingDiff = (Number(b.rating) || 0) - (Number(a.rating) || 0);
+      if (ratingDiff !== 0) return ratingDiff;
+      return (Number(b.votes) || 0) - (Number(a.votes) || 0);
+    });
+  } else {
+    matched.sort((a, b) => (Number(b.modified_at || 0) - Number(a.modified_at || 0)));
+  }
+
+  return matched;
+}
+
+function expandHomepageCatalogsWithQuickSearch(parsedCatalogs, quickSearchByPath) {
+  if (!quickSearchByPath || quickSearchByPath.size === 0) return parsedCatalogs;
+  const allItems = Array.from(quickSearchByPath.values());
+
+  for (const def of HOMEPAGE_CATALOG_DEFS) {
+    const baseMetas = Array.isArray(parsedCatalogs[def.id]) ? parsedCatalogs[def.id] : [];
+    const seenIds = new Set(baseMetas.map(m => m && m.id).filter(Boolean));
+    const merged = [...baseMetas];
+
+    const extraItems = filterAndSortQuickSearchForCatalog(def, allItems);
+    for (const item of extraItems) {
+      const meta = toCatalogMeta(item, def.type);
+      if (!meta || seenIds.has(meta.id)) continue;
+      seenIds.add(meta.id);
+      merged.push(meta);
+    }
+
+    if (merged.length > 0) {
+      parsedCatalogs[def.id] = merged;
+    }
+  }
+
+  return parsedCatalogs;
+}
+
 async function getHomepageCatalogs() {
   const now = Date.now();
   const isValid = (now - homepageCatalogsCache.timestamp < homepageCatalogsCache.ttl) &&
@@ -3353,30 +3452,9 @@ async function getHomepageCatalogs() {
     if ($) {
       const parsedCatalogs = extractHomepageCatalogs($, quickSearchByPath);
 
-      // Build Indian Movies catalog directly from the already-fetched quick-search map (0 extra requests)
-      const indianDef = HOMEPAGE_CATALOG_DEFS.find(d => d.countryId === INDIA_COUNTRY_ID);
-      if (indianDef && quickSearchByPath.size > 0) {
-        const indianItems = [];
-        for (const item of quickSearchByPath.values()) {
-          if (!item || item._kind === 'term') continue;
-          const isSeries = item.type === 'series' || String(item.url || '').startsWith('/series/');
-          if (isSeries) continue;
-          if (!Array.isArray(item.country_ids) || !item.country_ids.map(Number).includes(INDIA_COUNTRY_ID)) continue;
-          indianItems.push(item);
-        }
-        indianItems.sort((a, b) => (Number(b.modified_at || 0) - Number(a.modified_at || 0)));
-        const indianMetas = [];
-        const seenIndian = new Set();
-        for (const item of indianItems) {
-          const meta = toCatalogMeta(item, 'movie');
-          if (!meta || seenIndian.has(meta.id)) continue;
-          seenIndian.add(meta.id);
-          indianMetas.push(meta);
-        }
-        if (indianMetas.length > 0) {
-          parsedCatalogs[indianDef.id] = indianMetas;
-        }
-      }
+      // Expand all 10 catalogs using the already-fetched quick-search map (0 extra requests),
+      // keeping homepage-scraped items first in their original order and appending unique matches.
+      expandHomepageCatalogsWithQuickSearch(parsedCatalogs, quickSearchByPath);
 
       if (Object.keys(parsedCatalogs).length > 0) {
         homepageCatalogsCache = {
@@ -3621,6 +3699,10 @@ module.exports = {
   HOMEPAGE_CATALOG_DEFS,
   HOMEPAGE_CATALOG_CACHE_TTL,
   INDIA_COUNTRY_ID,
+  TURKEY_COUNTRY_ID,
+  KOREA_COUNTRY_ID,
+  ANIME_GENRE_ID,
+  expandHomepageCatalogsWithQuickSearch,
   extractSiteRatings,
   formatRatingsLine,
   siteRatingsCache,

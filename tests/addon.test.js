@@ -9,8 +9,8 @@ describe('Addon Manifest', () => {
     assert.ok(addon.manifest.resources.includes('meta'));
   });
 
-  test('manifest defines all 10 homepage catalogs matching the main site sections', () => {
-    assert.strictEqual(addon.manifest.catalogs.length, 10);
+  test('manifest defines all 9 homepage catalogs matching the main site sections', () => {
+    assert.strictEqual(addon.manifest.catalogs.length, 9);
 
     const expected = [
       { id: 'persian-streams-movies-updated', type: 'movie', name: 'فیلم‌های به روز شده' },
@@ -21,7 +21,6 @@ describe('Addon Manifest', () => {
       { id: 'persian-streams-series-korean', type: 'series', name: 'سریال‌های کره‌ای' },
       { id: 'persian-streams-series-turkish', type: 'series', name: 'سریال‌های ترکی' },
       { id: 'persian-streams-anime', type: 'series', name: 'انیمه' },
-      { id: 'persian-streams-series-chinese', type: 'series', name: 'سریال‌های چینی' },
       { id: 'persian-streams-movies-dubbed', type: 'movie', name: 'فیلم‌های دوبله فارسی' },
     ];
 
@@ -1046,5 +1045,66 @@ describe('New f2my fdl-* Layout (Series JSON + Movie Rows + Tags & Size)', () =>
     } finally {
       addon.siteRatingsCache.delete('tt7777777');
     }
+  });
+});
+
+describe('Quick-Search Catalog Expansion', () => {
+  test('expands all 9 catalogs while preserving homepage order and deduplicating', () => {
+    const parsedCatalogs = {
+      'persian-streams-movies-updated': [
+        { id: 'tt0000001', type: 'movie', name: 'Homepage Movie' },
+      ],
+    };
+
+    const quickSearchByPath = new Map([
+      ['/1/homepage-movie/', { _kind: 'post', imdb_id: 'tt0000001', title: 'Homepage Movie', type: 'post', url: '/1/homepage-movie/', year: 2026, rating: 6.5, votes: 100, modified_at: 500, is_dubbled: true, country_ids: [74922], genres_ids: [] }],
+      ['/2/top-2026-high/', { _kind: 'post', imdb_id: 'tt0000002', title: 'Top 2026 High', type: 'post', url: '/2/top-2026-high/', year: 2026, rating: 8.9, votes: 5000, modified_at: 300, is_dubbled: false, country_ids: [74924], genres_ids: [] }],
+      ['/3/top-2026-mid/', { _kind: 'post', imdb_id: 'tt0000003', title: 'Top 2026 Mid', type: 'post', url: '/3/top-2026-mid/', year: 2026, rating: 7.4, votes: 1000, modified_at: 400, is_dubbled: true, country_ids: [], genres_ids: [] }],
+      ['/4/old-dubbed/', { _kind: 'post', imdb_id: 'tt0000004', title: 'Old Dubbed', type: 'post', url: '/4/old-dubbed/', year: 2022, rating: 8.2, votes: 2000, modified_at: 600, is_dubbled: true, country_ids: [], genres_ids: [] }],
+      ['/series/global-show/', { _kind: 'post', imdb_id: 'tt1000001', title: 'Global Show', type: 'series', url: '/series/global-show/', year: 2026, modified_at: 700, country_ids: [74924], genres_ids: [49160] }],
+      ['/series/korean-show/', { _kind: 'post', imdb_id: 'tt1000002', title: 'Korean Show', type: 'series', url: '/series/korean-show/', year: 2026, modified_at: 650, country_ids: [addon.KOREA_COUNTRY_ID], genres_ids: [49160] }],
+      ['/series/turkish-show/', { _kind: 'post', imdb_id: 'tt1000003', title: 'Turkish Show', type: 'series', url: '/series/turkish-show/', year: 2026, modified_at: 620, country_ids: [addon.TURKEY_COUNTRY_ID], genres_ids: [49160] }],
+      ['/series/anime-show/', { _kind: 'post', imdb_id: 'tt1000004', title: 'Anime Show', type: 'series', url: '/series/anime-show/', year: 2026, modified_at: 610, country_ids: [74928], genres_ids: [49173, addon.ANIME_GENRE_ID] }],
+      ['/series/western-cartoon/', { _kind: 'post', imdb_id: 'tt1000006', title: 'Western Cartoon', type: 'series', url: '/series/western-cartoon/', year: 2026, modified_at: 600, country_ids: [74924], genres_ids: [49173] }],
+    ]);
+
+    const result = addon.expandHomepageCatalogsWithQuickSearch(parsedCatalogs, quickSearchByPath);
+
+    assert.deepStrictEqual(
+      result['persian-streams-movies-updated'].map(m => m.id),
+      ['tt0000001', 'tt0000004', 'tt0000003', 'tt0000002']
+    );
+    assert.deepStrictEqual(
+      result['persian-streams-movies-top'].map(m => m.id),
+      ['tt0000002', 'tt0000003', 'tt0000001']
+    );
+    assert.deepStrictEqual(
+      result['persian-streams-movies-indian'].map(m => m.id),
+      ['tt0000001']
+    );
+    assert.deepStrictEqual(
+      result['persian-streams-movies-dubbed'].map(m => m.id),
+      ['tt0000004', 'tt0000001', 'tt0000003']
+    );
+    assert.deepStrictEqual(
+      result['persian-streams-series-updated'].map(m => m.id),
+      ['tt1000001', 'tt1000002', 'tt1000003', 'tt1000004', 'tt1000006']
+    );
+    assert.deepStrictEqual(
+      result['persian-streams-series-global'].map(m => m.id),
+      ['tt1000001', 'tt1000006']
+    );
+    assert.deepStrictEqual(
+      result['persian-streams-series-korean'].map(m => m.id),
+      ['tt1000002']
+    );
+    assert.deepStrictEqual(
+      result['persian-streams-series-turkish'].map(m => m.id),
+      ['tt1000003']
+    );
+    assert.deepStrictEqual(
+      result['persian-streams-anime'].map(m => m.id),
+      ['tt1000004']
+    );
   });
 });
