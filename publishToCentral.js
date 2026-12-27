@@ -28,8 +28,9 @@ async function main() {
   console.log(`Manifest OK: ${manifest.name} ${manifest.version} (${manifest.id})`);
   console.log('Publishing addon to Stremio Central Catalog...');
 
-  await publishToCentral(MANIFEST_URL);
+  const result = await publishToCentral(MANIFEST_URL);
 
+  console.log('Stremio API response:', JSON.stringify(result));
   console.log('Addon published to Stremio Central Catalog successfully.');
 }
 
